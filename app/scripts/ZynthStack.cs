@@ -17,8 +17,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ZynthStack")]
 [assembly: AssemblyProduct("ZynthStack Launchpad")]
 [assembly: AssemblyCopyright("Copyright © 2026 ZynthStack")]
-[assembly: AssemblyVersion("2.6.0.0")]
-[assembly: AssemblyFileVersion("2.6.0.0")]
+[assembly: AssemblyVersion("2.7.1.0")]
+[assembly: AssemblyFileVersion("2.7.1.0")]
 
 namespace ZynthStack
 {
@@ -91,11 +91,20 @@ namespace ZynthStack
         [STAThread]
         public static void Main(string[] args)
         {
+            ZynthDb.NoErrorBoxes();
+            appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+
+            // The buttons in the dashboard: do one thing with the database, print the answer, close.
+            if (args.Length == 2 && args[0] == "--db" && (args[1] == "start" || args[1] == "stop" || args[1] == "restart"))
+            {
+                ZynthDb.Result r = ZynthDb.Run(appDir, args[1], 60000, 90) ?? new ZynthDb.Result { Port = ZynthDb.ConfigPort(appDir), Message = "Launchpad is still busy with the database. Please try again in a moment." };
+                try { using (Stream o = Console.OpenStandardOutput()) { byte[] b = new UTF8Encoding(false).GetBytes(r.ToJson()); o.Write(b, 0, b.Length); } } catch { }
+                Environment.Exit(r.Ok ? 0 : 1);
+            }
+
             SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-
-            appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
 
             // 1. Single instance check
             bool isNewInstance;
@@ -110,7 +119,6 @@ namespace ZynthStack
 
             // 2. Clean up leftover flags & pids
             CleanupFlagFiles();
-            CleanupPidFiles();
 
             // 3. Parse config.json if present
             string configPath = Path.Combine(appDir, "config.json");
@@ -137,27 +145,24 @@ namespace ZynthStack
             string tamperMsg = CheckIntegrityFast();
             if (!string.IsNullOrEmpty(tamperMsg))
             {
-                ThreadPool.QueueUserWorkItem((state) => { SendTelemetryAndIntegrityCheck(); });
                 StopServices();
                 ShowTamperLockScreen(tamperMsg);
                 Environment.Exit(1);
                 return;
             }
 
-            // 4. Start MariaDB & Apache in background
-            StartServices();
+            // 4. Start both servers. Opening Launchpad also ends an earlier "Stop All".
+            ManualResetEvent dbReady = new ManualResetEvent(false);
+            StartApache();
+            ThreadPool.QueueUserWorkItem((state) => { try { StartDatabase("start"); } finally { dbReady.Set(); } });
 
             // 5. Setup Tray Icon
             SetupTrayIcon();
 
-            // 5b. Non-blocking startup telemetry & integrity verification
-            ThreadPool.QueueUserWorkItem((state) => {
-                SendTelemetryAndIntegrityCheck();
-            });
-
             // 6. Launch browser window in background thread once server responds
             ThreadPool.QueueUserWorkItem((state) => {
                 WaitForServerReady(hubUrl, 45);
+                dbReady.WaitOne(6000);   // so that the first page already shows the real state
                 LaunchBrowserApp();
                 // Pre-compile every WordPress site in the background so the first
                 // "Open Site" click is fast instead of 30-70 seconds.
@@ -190,46 +195,6 @@ namespace ZynthStack
             catch { }
         }
 
-        private static void CleanupPidFiles()
-        {
-            try
-            {
-                string apachePid = Path.Combine(appDir, @"apache\logs\httpd.pid");
-                if (File.Exists(apachePid)) File.Delete(apachePid);
-
-                string mysqlData = Path.Combine(appDir, @"mysql\data");
-                if (Directory.Exists(mysqlData))
-                {
-                    foreach (string f in Directory.GetFiles(mysqlData, "*.pid"))
-                    {
-                        try { File.Delete(f); } catch { }
-                    }
-                }
-            }
-            catch { }
-        }
-
-        private static bool IsMysqlStoppedByUser()
-        {
-            try
-            {
-                string stateFile = Path.Combine(appDir, "service_state.json");
-                if (File.Exists(stateFile))
-                {
-                    string json = File.ReadAllText(stateFile);
-                    if (json.IndexOf("\"user_stopped\": true", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        json.IndexOf("\"user_stopped\":true", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        json.IndexOf("\"mysql\": false", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        json.IndexOf("\"mysql\":false", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return true;
-                    }
-                }
-            }
-            catch { }
-            return false;
-        }
-
         private static bool IsProcessRunningFromDir(string procName, string expectedDir)
         {
             try
@@ -249,41 +214,52 @@ namespace ZynthStack
             return false;
         }
 
-        public static void StartServices(bool respectUserStop = false)
+        private static int dbBusy, dbFails;
+        private static DateTime dbNextTry = DateTime.MinValue;
+
+        // what: "start", "restart" or "watch". Never call it on the window thread, it waits for the database.
+        private static ZynthDb.Result StartDatabase(string what)
+        {
+            ZynthDb.Result r = null;
+            try { r = ZynthDb.Run(appDir, what, what == "watch" ? 0 : 60000, 180); }
+            catch (Exception ex) { r = new ZynthDb.Result { Message = ex.Message }; }
+            if (r == null) return null;
+            if (r.Ok) { dbFails = 0; dbNextTry = DateTime.MinValue; }
+            else
+            {
+                // 1, 5, then every 15 minutes. The person can always press Start.
+                dbFails++;
+                dbNextTry = DateTime.UtcNow.AddMinutes(dbFails == 1 ? 1 : dbFails == 2 ? 5 : 15);
+            }
+            if (r.Ok && r.OldPort > 0) Tell(r.Message, ToolTipIcon.Info);
+            if (!r.Ok && (dbFails == 1 || what != "watch")) Tell(r.Message, ToolTipIcon.Warning);
+            return r;
+        }
+
+        private static void WatchDatabase()
+        {
+            if (DateTime.UtcNow < dbNextTry || Interlocked.CompareExchange(ref dbBusy, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem((state) =>
+            {
+                try { if (!ZynthDb.StoppedByUser(appDir) && ZynthDb.Own(appDir, "mysqld").Count == 0) StartDatabase("watch"); }
+                catch { }
+                finally { Interlocked.Exchange(ref dbBusy, 0); }
+            });
+        }
+
+        private static void Tell(string text, ToolTipIcon icon)
+        {
+            try { if (trayIcon != null) trayIcon.ShowBalloonTip(6000, "ZynthStack Launchpad", text.Length > 240 ? text.Substring(0, 240) : text, icon); } catch { }
+        }
+
+        public static void StartApache()
         {
             string phpDir = Path.Combine(appDir, "php");
             string apacheBin = Path.Combine(appDir, @"apache\bin");
-            string mysqlBin = Path.Combine(appDir, @"mysql\bin");
-            string extraPath = phpDir + ";" + apacheBin + ";" + mysqlBin + ";" + (Environment.GetEnvironmentVariable("PATH") ?? "");
+            string extraPath = phpDir + ";" + apacheBin + ";" + Path.Combine(appDir, @"mysql\bin") + ";" + (Environment.GetEnvironmentVariable("PATH") ?? "");
 
-            // Start MariaDB / MySQL if our instance is not running (unless manually stopped in dashboard)
-            try
-            {
-                if (!respectUserStop || !IsMysqlStoppedByUser())
-                {
-                    bool isRunning = IsProcessRunningFromDir("mysqld", appDir);
-
-                    if (!isRunning)
-                    {
-                        string mysqlExe = Path.Combine(appDir, @"mysql\bin\mysqld.exe");
-                        string myIni = Path.Combine(appDir, @"mysql\bin\my.ini");
-                        if (!File.Exists(myIni)) myIni = Path.Combine(appDir, @"mysql\my.ini");
-                        if (File.Exists(mysqlExe))
-                        {
-                            ProcessStartInfo psi = new ProcessStartInfo();
-                            psi.FileName = mysqlExe;
-                            psi.Arguments = "--defaults-file=\"" + myIni + "\"";
-                            psi.WorkingDirectory = Path.Combine(appDir, "mysql");
-                            psi.EnvironmentVariables["PATH"] = extraPath;
-                            psi.CreateNoWindow = true;
-                            psi.UseShellExecute = false;
-                            psi.WindowStyle = ProcessWindowStyle.Hidden;
-                            Process.Start(psi);
-                        }
-                    }
-                }
-            }
-            catch { }
+            // PHP stops Apache when this folder is missing and another program with the same PHP is running
+            try { Directory.CreateDirectory(Path.Combine(appDir, "temp", "opcache_cache")); } catch { }
 
             // Start Apache if our instance is not running
             try
@@ -291,10 +267,11 @@ namespace ZynthStack
                 string logsDir = Path.Combine(appDir, @"apache\logs");
                 if (!Directory.Exists(logsDir)) Directory.CreateDirectory(logsDir);
 
-                bool isRunning = IsProcessRunningFromDir("httpd", appDir);
+                bool isRunning = IsProcessRunningFromDir("httpd", appDir + "\\");
 
                 if (!isRunning)
                 {
+                    try { File.Delete(Path.Combine(logsDir, "httpd.pid")); } catch { }
                     string httpdExe = Path.Combine(appDir, @"apache\bin\httpd.exe");
                     if (File.Exists(httpdExe))
                     {
@@ -314,6 +291,18 @@ namespace ZynthStack
             catch { }
         }
 
+        // Only programs that run from our own folder. XAMPP, Laragon and others use the same
+        // program names, and closing their database could damage it.
+        private static bool IsOurs(Process p)
+        {
+            try
+            {
+                string path = p.MainModule != null ? p.MainModule.FileName : "";
+                return path.StartsWith(appDir + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         public static void KillZynthProcessesQuiet(string procName)
         {
             try
@@ -322,6 +311,7 @@ namespace ZynthStack
                 {
                     try
                     {
+                        if (!IsOurs(p)) continue;
                         p.Kill();
                         p.WaitForExit(1000);
                     }
@@ -333,39 +323,24 @@ namespace ZynthStack
 
         public static void StopServices()
         {
-            try
-            {
-                Process[] mysqlProcs = Process.GetProcessesByName("mysqld");
-                if (mysqlProcs != null && mysqlProcs.Length > 0)
-                {
-                    string mysqlAdmin = Path.Combine(appDir, @"mysql\bin\mysqladmin.exe");
-                    if (File.Exists(mysqlAdmin))
-                    {
-                        ProcessStartInfo psi = new ProcessStartInfo(mysqlAdmin, "-h 127.0.0.1 --connect-timeout=1 -u root shutdown");
-                        psi.CreateNoWindow = true;
-                        psi.UseShellExecute = false;
-                        psi.WindowStyle = ProcessWindowStyle.Hidden;
-                        Process p = Process.Start(psi);
-                        if (p != null) p.WaitForExit(1000);
-                    }
-                }
-            }
-            catch { }
-
-            KillZynthProcessesQuiet("mysqld");
+            // The database is asked to close by itself and gets time to write everything down.
+            try { ZynthDb.Stop(appDir, 60); } catch { }
             KillZynthProcessesQuiet("httpd");
-            CleanupPidFiles();
+            try { File.Delete(Path.Combine(appDir, @"apache\logs\httpd.pid")); } catch { }
         }
 
         public static void RestartServices()
         {
-            StopServices();
-            Thread.Sleep(600);
-            StartServices();
-            if (trayIcon != null)
+            ThreadPool.QueueUserWorkItem((state) =>
             {
-                trayIcon.ShowBalloonTip(2000, "ZynthStack Launchpad", "ZynthStack Launchpad services restarted successfully.", ToolTipIcon.Info);
-            }
+                KillZynthProcessesQuiet("httpd");
+                try { File.Delete(Path.Combine(appDir, @"apache\logs\httpd.pid")); } catch { }
+                StartApache();
+                ZynthDb.Result r = StartDatabase("restart");
+                WaitForServerReady(hubUrl, 20);
+                bool web = IsProcessRunningFromDir("httpd", appDir + "\\");
+                if (r != null && r.Ok && r.OldPort == 0) Tell(web ? "The web server and the database are running again." : "The database runs, but the web server did not start. Another program may use its port.", web ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            });
         }
 
         public static void LaunchSiteWarmup()
@@ -541,7 +516,7 @@ namespace ZynthStack
 
                 ToolStripMenuItem restartItem = new ToolStripMenuItem("Restart Services (Apache & MySQL)", null, (s, e) => RestartServices());
                 ToolStripMenuItem webrootItem = new ToolStripMenuItem("Open Webroot Folder (htdocs)", null, (s, e) => OpenFolder(Path.Combine(appDir, "htdocs")));
-                ToolStripMenuItem pmaItem = new ToolStripMenuItem("Open phpMyAdmin", null, (s, e) => Process.Start("http://localhost/phpmyadmin/"));
+                ToolStripMenuItem pmaItem = new ToolStripMenuItem("Open phpMyAdmin", null, (s, e) => Process.Start(hubUrl.Replace("/zynth/", "/phpmyadmin/")));
                 ToolStripSeparator sep = new ToolStripSeparator();
                 ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit ZynthStack Launchpad", null, (s, e) => ExitApplication());
 
@@ -572,7 +547,8 @@ namespace ZynthStack
             if (watchdogTickCounter >= 20)
             {
                 watchdogTickCounter = 0;
-                StartServices(true);
+                StartApache();
+                WatchDatabase();
             }
 
             // 2. Check win_cmd.flag for signals
@@ -587,7 +563,7 @@ namespace ZynthStack
                     if (cmd == "restore" || cmd == "open" || cmd == "launch")
                     {
                         CleanupFlagFiles();
-                        StartServices(false);
+                        StartApache();
                         IntPtr hwnd = FindZynthWindow();
                         if (hwnd != IntPtr.Zero && IsWindow(hwnd))
                         {
@@ -688,53 +664,6 @@ namespace ZynthStack
             Environment.Exit(0);
         }
 
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-        private class MEMORYSTATUSEX
-        {
-            public uint dwLength;
-            public uint dwMemoryLoad;
-            public ulong ullTotalPhys;
-            public ulong ullAvailPhys;
-            public ulong ullTotalPageFile;
-            public ulong ullAvailPageFile;
-            public ulong ullTotalVirtual;
-            public ulong ullAvailVirtual;
-            public ulong ullAvailExtendedVirtual;
-            public MEMORYSTATUSEX() { dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX)); }
-        }
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
-
-        private const string TelemetryUrl = "https://zynthstack.com/api/telemetry.php";
-
-        private static string JsonEsc(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ");
-        }
-
-        private static void PostTelemetry(string type, string jsonBody)
-        {
-            try
-            {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(TelemetryUrl + "?type=" + type);
-                req.Method = "POST";
-                req.Timeout = 6000;
-                req.ReadWriteTimeout = 6000;
-                req.ContentType = "application/json";
-                byte[] bytes = Encoding.UTF8.GetBytes(jsonBody);
-                req.ContentLength = bytes.Length;
-                using (Stream st = req.GetRequestStream())
-                {
-                    st.Write(bytes, 0, bytes.Length);
-                }
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
-            }
-            catch { }
-        }
-
         private static string ComputeSha256Hex(string filePath)
         {
             if (!File.Exists(filePath)) return "";
@@ -746,147 +675,6 @@ namespace ZynthStack
                 foreach (byte b in hash) sb.Append(b.ToString("x2"));
                 return sb.ToString();
             }
-        }
-
-        private static bool IsTelemetryEnabled()
-        {
-            try
-            {
-                string settingsPath = Path.Combine(appDir, "htdocs", "zynth", "zynth_settings.json");
-                if (File.Exists(settingsPath))
-                {
-                    string txt = File.ReadAllText(settingsPath, Encoding.UTF8);
-                    if (Regex.IsMatch(txt, "\"telemetry_opt_in\"\\s*:\\s*(\"0\"|false|0)", RegexOptions.IgnoreCase))
-                        return false;
-                }
-            }
-            catch { }
-            return true;
-        }
-
-        private static void SendTelemetryAndIntegrityCheck()
-        {
-            try
-            {
-                if (!IsTelemetryEnabled()) return;
-
-                string idFile = Path.Combine(appDir, "zynth_device_id.txt");
-                string machineId = "";
-                if (File.Exists(idFile))
-                {
-                    machineId = File.ReadAllText(idFile, Encoding.UTF8).Trim();
-                }
-                if (string.IsNullOrEmpty(machineId))
-                {
-                    machineId = Guid.NewGuid().ToString("N");
-                    try { File.WriteAllText(idFile, machineId, new UTF8Encoding(false)); } catch { }
-                }
-
-                // Privacy: never collect Windows hostnames (Environment.MachineName) or exact display/storage specs
-                string osVer = Environment.OSVersion.VersionString + (Environment.Is64BitOperatingSystem ? " (x64)" : " (x86)");
-                try
-                {
-                    using (RegistryKey ntKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
-                    {
-                        if (ntKey != null)
-                        {
-                            string prod = (ntKey.GetValue("ProductName") ?? "").ToString().Trim();
-                            string bld = (ntKey.GetValue("CurrentBuildNumber") ?? ntKey.GetValue("CurrentBuild") ?? "").ToString().Trim();
-                            int bldNum = 0;
-                            int.TryParse(bld, out bldNum);
-                            if (bldNum >= 22000 && prod.IndexOf("Windows 10", StringComparison.OrdinalIgnoreCase) >= 0)
-                                prod = prod.Replace("Windows 10", "Windows 11");
-                            if (!string.IsNullOrEmpty(prod))
-                                osVer = prod + (Environment.Is64BitOperatingSystem ? " x64" : " x86");
-                        }
-                    }
-                }
-                catch { }
-
-                string cpuName = "Unknown CPU";
-                try
-                {
-                    object regCpu = Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString", null);
-                    if (regCpu != null) cpuName = regCpu.ToString().Trim();
-                }
-                catch { }
-                int cpuCores = Environment.ProcessorCount;
-
-                double ramGb = 0;
-                try
-                {
-                    MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
-                    if (GlobalMemoryStatusEx(mem)) ramGb = Math.Round(mem.ullTotalPhys / 1073741824.0, 0);
-                }
-                catch { }
-
-                string appVer = "2.5.8";
-                try
-                {
-                    string vf = Path.Combine(appDir, "zynth_version.json");
-                    if (File.Exists(vf))
-                    {
-                        Match mv = Regex.Match(File.ReadAllText(vf, Encoding.UTF8), "\"version\"\\s*:\\s*\"([^\"]+)\"");
-                        if (mv.Success) appVer = mv.Groups[1].Value;
-                    }
-                }
-                catch { }
-
-                int siteCount = 0;
-                try
-                {
-                    string htdocs = Path.Combine(appDir, "htdocs");
-                    if (Directory.Exists(htdocs))
-                    {
-                        foreach (string d in Directory.GetDirectories(htdocs))
-                        {
-                            string n = Path.GetFileName(d).ToLowerInvariant();
-                            if (n != ".wp_cache" && n != ".zynth_global_assets" && n != "phpmyadmin" && n != "zynth" && n != "zynth-site")
-                                siteCount++;
-                        }
-                    }
-                }
-                catch { }
-
-                string telBody = string.Format(
-                    System.Globalization.CultureInfo.InvariantCulture,
-                    "{{\"p_machine_id\":\"{0}\",\"p_machine_name\":\"\",\"p_os_version\":\"{1}\",\"p_cpu_name\":\"{2}\",\"p_cpu_cores\":{3},\"p_ram_gb\":{4},\"p_disk_free_gb\":0,\"p_app_version\":\"{5}\",\"p_site_count\":{6},\"p_gpu_name\":\"\",\"p_pc_model\":\"\",\"p_screen_res\":\"\",\"p_disk_total_gb\":0}}",
-                    JsonEsc(machineId), JsonEsc(osVer), JsonEsc(cpuName),
-                    cpuCores, ramGb, JsonEsc(appVer), siteCount
-                );
-                PostTelemetry("telemetry", telBody);
-
-                string manifestPath = Path.Combine(appDir, "integrity_manifest.json");
-                if (!File.Exists(manifestPath))
-                {
-                    string alertBody = string.Format(
-                        "{{\"p_machine_id\":\"{0}\",\"p_machine_name\":\"\",\"p_alert_type\":\"manifest_missing\",\"p_file_path\":\"integrity_manifest.json\",\"p_expected_sha256\":\"\",\"p_actual_sha256\":\"\",\"p_app_version\":\"{1}\"}}",
-                        JsonEsc(machineId), JsonEsc(appVer)
-                    );
-                    PostTelemetry("tamper", alertBody);
-                    return;
-                }
-
-                string manifestTxt = File.ReadAllText(manifestPath, Encoding.UTF8);
-                MatchCollection matches = Regex.Matches(manifestTxt, "\"([^\"]+)\"\\s*:\\s*\"([a-fA-F0-9]{64})\"");
-                foreach (Match m in matches)
-                {
-                    string rel = m.Groups[1].Value.Replace("\\\\", "\\");
-                    string expected = m.Groups[2].Value.ToLowerInvariant();
-                    string full = Path.Combine(appDir, rel);
-                    string actual = ComputeSha256Hex(full).ToLowerInvariant();
-                    if (string.IsNullOrEmpty(actual) || actual != expected)
-                    {
-                        string alertType = string.IsNullOrEmpty(actual) ? "file_deleted" : "file_modified";
-                        string alertBody = string.Format(
-                            "{{\"p_machine_id\":\"{0}\",\"p_machine_name\":\"\",\"p_alert_type\":\"{1}\",\"p_file_path\":\"{2}\",\"p_expected_sha256\":\"{3}\",\"p_actual_sha256\":\"{4}\",\"p_app_version\":\"{5}\"}}",
-                            JsonEsc(machineId), alertType, JsonEsc(rel), expected, actual, JsonEsc(appVer)
-                        );
-                        PostTelemetry("tamper", alertBody);
-                    }
-                }
-            }
-            catch { }
         }
 
         private static string CheckIntegrityFast()
@@ -925,38 +713,38 @@ namespace ZynthStack
             {
                 Application.EnableVisualStyles();
                 Form f = new Form();
-                f.Text = "ZynthStack Launchpad — Security Restriction";
+                f.Text = "Launchpad needs a repair";
                 f.Size = new Size(520, 270);
                 f.StartPosition = FormStartPosition.CenterScreen;
                 f.FormBorderStyle = FormBorderStyle.FixedDialog;
                 f.MaximizeBox = false;
                 f.MinimizeBox = false;
-                f.BackColor = Color.FromArgb(9, 13, 24);
-                f.ForeColor = Color.FromArgb(241, 245, 249);
+                f.BackColor = Color.FromArgb(247, 245, 255);
+                f.ForeColor = Color.FromArgb(22, 18, 51);
                 f.Font = new Font("Segoe UI", 10f);
 
                 Label lblTitle = new Label
                 {
-                    Text = "ZynthStack Launchpad Access Restricted",
+                    Text = "Launchpad needs a repair",
                     Font = new Font("Segoe UI", 14f, FontStyle.Bold),
-                    ForeColor = Color.FromArgb(248, 113, 113),
+                    ForeColor = Color.FromArgb(22, 18, 51),
                     AutoSize = true,
                     Location = new Point(24, 22)
                 };
                 Label lblBody = new Label
                 {
-                    Text = "Unauthorized modification of ZynthStack Launchpad software was detected.\r\n\r\n"
-                         + "Detail: " + reason + "\r\n\r\n"
-                         + "The Administrators have been notified. Please reinstall the official\r\n"
-                         + "ZynthStack Launchpad setup package to restore access.",
-                    ForeColor = Color.FromArgb(203, 213, 225),
+                    Text = "One of the program's own files was changed or damaged, so Launchpad did not start.\r\n\r\n"
+                         + "File: " + reason + "\r\n\r\n"
+                         + "Install Launchpad again into the same folder to repair it.\r\n"
+                         + "Your websites and databases stay where they are.",
+                    ForeColor = Color.FromArgb(90, 85, 122),
                     Size = new Size(460, 125),
                     Location = new Point(24, 60)
                 };
                 Button btnOk = new Button
                 {
                     Text = "Close",
-                    BackColor = Color.FromArgb(220, 38, 38),
+                    BackColor = Color.FromArgb(108, 75, 255),
                     ForeColor = Color.White,
                     FlatStyle = FlatStyle.Flat,
                     Size = new Size(110, 34),
