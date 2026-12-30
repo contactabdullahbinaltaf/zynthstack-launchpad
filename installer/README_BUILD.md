@@ -1,12 +1,28 @@
-# ZynthStack Launchpad 2.6 Enterprise — Standalone Installer Build
+# Building the Launchpad installer
 
-This directory (`C:\Orion_Studio\Sharezynthstudio`) contains the compiler and distribution pipeline for **ZynthStack Launchpad 2.6 Enterprise**.
+Everything is built from this workspace. The build never reads or writes the installed program on this PC.
 
-## Files
-- `ZynthInstaller.cs`: Graphical Windows installer with the mandatory scroll-gated **Terms and Conditions** screen (`Version 2.6.0 • Effective December 2026`), directory picker, automatic port allocation (`80`/`8080+` HTTP, `3306`/`3307+` MySQL), and self-contained runtime extraction.
-- `build_installer.ps1`: Stages a clean copy of Apache, PHP 8.2, MariaDB/MySQL, phpMyAdmin, and `htdocs/zynth` (without modifying the source installation in `C:\Orion_Studio`), compresses it into `zynth_payload.zip`, and compiles `ZynthStack_Launchpad_v2.6.0_Setup.exe` (the old `ZynthStack_v2.5_Enterprise_Setup.exe` is kept beside it) via `.NET Framework csc.exe`.
+| File | What it is |
+|---|---|
+| `ZynthInstaller.cs` | The installer: `Engine` does the work, `SetupWindow` is the window (WPF, look of zynthstack.com) |
+| `build_installer.ps1` | Puts the parts together and compiles them |
+| `runtime\zynth_runtime.zip` | Apache 2.4, PHP 8.3, MariaDB 11.4, phpMyAdmin, WordPress and WP-CLI, with a new and empty database |
+| `runtime\repair` | One program of MariaDB 10.4.34. The installer closes old database files with it, because 11.4 refuses files of 10.4 that were not closed properly |
+| `..\app` | The program itself: dashboard, window program, helper scripts, settings |
+| `..\dist` | The finished installer |
 
-## Rebuild Command
+The folder `runtime` is not in the public repository, because it is too big for it (about 260 MB). Without it the installer cannot be built. The finished installer is at https://zynthstack.com/launchpad/.
+
+Build it:
+
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Orion_Studio\Sharezynthstudio\build_installer.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
+
+Rules:
+
+- The database is always made new. A copied one keeps traces of deleted websites, and those would go to everybody.
+- The build stops when it finds crash reports, key files or names of this PC.
+- For a new version, change the number in `build_installer.ps1`, `ZynthInstaller.cs`, `ZynthStack.cs`, `index.php` and `LICENSE.md`.
+- An update deletes only the list in `ProgramParts`. A new program file outside of these folders must be added there. Never add a folder that can hold something the person made.
+- MariaDB must never go back to an older version, or updates cannot open the databases of the users.

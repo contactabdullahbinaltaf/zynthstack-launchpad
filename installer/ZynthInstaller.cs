@@ -1,9 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -11,955 +11,473 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
-using System.Windows.Forms;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using Path = System.IO.Path;
+using ZynthDb = ZynthStack.ZynthDb;
+
+[assembly: AssemblyTitle("ZynthStack Launchpad Setup")]
+[assembly: AssemblyProduct("ZynthStack Launchpad")]
+[assembly: AssemblyCompany("ZynthStack")]
+[assembly: AssemblyVersion("2.7.1.0")]
+[assembly: AssemblyFileVersion("2.7.1.0")]
 
 namespace ZynthStackInstaller
 {
     static class Program
     {
-        [DllImport("user32.dll")]
-        private static extern bool SetProcessDPIAware();
-
         [STAThread]
         static void Main(string[] args)
         {
-            SetProcessDPIAware();
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-
+            ZynthDb.NoErrorBoxes();
             string upgradePath = null;
-            if (args != null)
+            for (int i = 0; i < args.Length - 1; i++)
             {
-                for (int i = 0; i < args.Length - 1; i++)
+                if (args[i].Equals("--upgrade", StringComparison.OrdinalIgnoreCase) || args[i].Equals("/UPGRADE", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (args[i].Equals("--upgrade", StringComparison.OrdinalIgnoreCase) ||
-                        args[i].Equals("/UPGRADE", StringComparison.OrdinalIgnoreCase))
-                    {
-                        upgradePath = args[i + 1];
-                        break;
-                    }
+                    upgradePath = args[i + 1].Trim().Trim('"');
+                    break;
                 }
             }
-            Application.Run(new InstallerForm(upgradePath));
+            new Application().Run(new SetupWindow(upgradePath).Window);
         }
     }
 
-    public class GradientProgressBar : Control
+    // Everything that touches the disk. It knows nothing about the window.
+    public class Engine
     {
-        private int _value = 0;
-        public int Value
+        public const string InstallerVersion = "2.7.1";
+        public int allocatedHttpPort = 80;
+        public int allocatedMysqlPort = 3306;
+        public bool Shortcuts = true;
+        public bool Defender = false;
+        public Action<int, string> OnProgress = delegate { };
+        public Action<string> OnLog = delegate { };
+
+        private void LogLine(string msg) { OnLog(msg); }
+        private void SetProgress(int pct, string status) { OnProgress(pct, status); }
+
+        public static bool IsPortFree(int port) { return ZynthDb.IsPortFree(port); }
+
+        public void ChoosePorts()
         {
-            get { return _value; }
-            set { _value = Math.Max(0, Math.Min(100, value)); Invalidate(); }
+            // websites use 8081 and up, so those numbers stay free for them
+            allocatedHttpPort = new[] { 80, 8080, 8070, 8071, 8072, 8073, 8074, 8075 }.FirstOrDefault(IsPortFree);
+            if (allocatedHttpPort == 0) allocatedHttpPort = 8080;
+            allocatedMysqlPort = Enumerable.Range(3306, 40).FirstOrDefault(IsPortFree);
+            if (allocatedMysqlPort == 0) allocatedMysqlPort = 3307;
         }
 
-        public GradientProgressBar()
+        // An older Launchpad on this PC, so that it is updated and not installed a second time. null = none.
+        public static string FindLaunchpad()
         {
-            DoubleBuffered = true;
-            Height = 14;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Rectangle rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (GraphicsPath bgPath = RoundedRect(rect, 7))
-            using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(24, 34, 56)))
-            using (Pen borderPen = new Pen(Color.FromArgb(45, 65, 98), 1))
-            {
-                e.Graphics.FillPath(bgBrush, bgPath);
-                e.Graphics.DrawPath(borderPen, bgPath);
-            }
-
-            if (_value > 0)
-            {
-                int fillW = Math.Max(14, (int)((Width - 2) * (_value / 100.0)));
-                Rectangle fillRect = new Rectangle(1, 1, fillW, Height - 3);
-                using (GraphicsPath fillPath = RoundedRect(fillRect, 6))
-                using (LinearGradientBrush grad = new LinearGradientBrush(
-                    fillRect,
-                    Color.FromArgb(37, 99, 235),
-                    Color.FromArgb(16, 185, 129),
-                    LinearGradientMode.Horizontal))
+            List<string> dirs = new List<string>();
+            foreach (Environment.SpecialFolder sf in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.Programs })
+                foreach (string lnk in new[] { "ZynthStack Launchpad.lnk", "ZynthStack Launchpad\\ZynthStack Launchpad.lnk", "Zynth Stack.lnk", "Zynth Stack\\Zynth Stack.lnk" })
                 {
-                    e.Graphics.FillPath(grad, fillPath);
-                }
-            }
-        }
-
-        private GraphicsPath RoundedRect(Rectangle bounds, int radius)
-        {
-            int d = radius * 2;
-            GraphicsPath path = new GraphicsPath();
-            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
-    }
-
-    public class InstallerForm : Form
-    {
-        private Panel sidebarPanel;
-        private Panel contentPanel;
-        private Panel[] stepPanels = new Panel[4];
-        private Label[] stepNavLabels = new Label[4];
-        private int currentStep = 0;
-
-        // Step 1: Welcome & System Check
-        private Label lblSysOs, lblSysDisk, lblSysPorts, lblSysRuntime;
-        private Button btnStep1Next;
-
-        // Step 2: License Agreement
-        private RichTextBox rtbLicense;
-        private CheckBox chkAcceptLicense;
-        private TextBox txtLicenseKey;
-        private Label lblLicenseStatus;
-        private Button btnStep2Back, btnStep2Next;
-
-        // Step 3: Destination & Components
-        private TextBox txtInstallDir;
-        private Button btnBrowseDir;
-        private CheckBox chkCompCore, chkCompPhpMyAdmin, chkCompWpCache, chkCompShortcuts, chkTelemetryConsent, chkDefenderExclusion;
-        private Label lblPortSummary;
-        private Button btnStep3Back, btnStartInstall;
-
-        // Step 4: Installing & Verification
-        private GradientProgressBar progressBar;
-        private Label lblInstallStatus, lblInstallPct;
-        private TextBox txtInstallLog;
-        private Button btnLaunchApp, btnFinishClose;
-
-        private int allocatedHttpPort = 80;
-        private int allocatedMysqlPort = 3306;
-        private readonly string initialUpgradePath;
-        private const string InstallerVersion = "2.6.0";
-
-        private readonly Color BgMain = Color.FromArgb(9, 13, 24);
-        private readonly Color BgSidebar = Color.FromArgb(13, 20, 36);
-        private readonly Color BgCard = Color.FromArgb(17, 26, 46);
-        private readonly Color AccentCyan = Color.FromArgb(34, 211, 238);
-        private readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
-        private readonly Color AccentGreen = Color.FromArgb(16, 185, 129);
-        private readonly Color TextPrimary = Color.FromArgb(241, 245, 249);
-        private readonly Color TextMuted = Color.FromArgb(148, 163, 184);
-
-        private const string LICENSE_TEXT = @"ZYNTHSTACK LAUNCHPAD 2.6 ENTERPRISE — END USER LICENSE AGREEMENT (EULA)
-Version 2.6.0 • Effective December 2026
-
-IMPORTANT: READ CAREFULLY BEFORE INSTALLING OR USING THIS SOFTWARE.
-
-1. GRANT OF LICENSE
-Subject to your compliance with the terms of this Agreement, you are granted a non-exclusive, non-transferable license to install and use ZynthStack Launchpad 2.6 Enterprise (""Software"") on local Windows workstations for web development, testing, WordPress management, and local publishing.
-
-2. SELF-CONTAINED LOCAL RUNTIME
-This distribution bundles portable runtimes including Apache HTTP Server, PHP 8.3, MariaDB 11.4 LTS, phpMyAdmin, WordPress Core offline cache, and Visual C++ portable runtime libraries. All projects, databases, and backups created by you remain 100% under your local ownership and control.
-
-3. RESTRICTIONS
-You may not:
-  a) Reverse engineer, decompile, or strip proprietary branding from the ZynthStack Launchpad Enterprise Studio interface;
-  b) Distribute or resell the commercial Enterprise Studio binary as a competing product without written authorization;
-  c) Expose default local development credentials (e.g., local MariaDB root with no password) to untrusted public networks.
-
-4. INSTALLATION INTEGRITY & OPTIONAL TELEMETRY
-To protect against unauthorized modification and binary tampering, the Software verifies installation integrity using SHA-256 checksums of core ZynthStack Launchpad files against the installation manifest. When optional anonymous telemetry is enabled, ZynthStack Launchpad sends only non-personal technical data (app version, basic OS/CPU tier, a random non-reversible Install ID, integrity/crash status, and last active date). ZynthStack Launchpad NEVER collects Windows hostnames, exact display/storage specs, WordPress websites, databases, passwords, or personal files. You can opt out during Setup or at any time in Settings -> Performance & Privacy.
-
-5. DISCLAIMER OF WARRANTIES
-THE SOFTWARE IS PROVIDED ""AS IS"", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-
-6. LIMITATION OF LIABILITY
-IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.";
-
-        public InstallerForm(string upgradePath = null)
-        {
-            initialUpgradePath = string.IsNullOrWhiteSpace(upgradePath) ? null : upgradePath.Trim();
-            InitializeUI();
-            if (!string.IsNullOrEmpty(initialUpgradePath) && Directory.Exists(initialUpgradePath))
-            {
-                txtInstallDir.Text = initialUpgradePath;
-                chkAcceptLicense.Checked = true;
-                btnStartInstall.Text = "Upgrade Now  →";
-            }
-            RunPreFlightChecks();
-            ShowStep((!string.IsNullOrEmpty(initialUpgradePath) && Directory.Exists(initialUpgradePath)) ? 2 : 0);
-        }
-
-        private void InitializeUI()
-        {
-            Text = "ZynthStack Launchpad 2.6 Enterprise — Setup Wizard";
-            Size = new Size(920, 610);
-            StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            BackColor = BgMain;
-            ForeColor = TextPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-
-            // Left Sidebar Stepper
-            sidebarPanel = new Panel
-            {
-                Dock = DockStyle.Left,
-                Width = 245,
-                BackColor = BgSidebar,
-                Padding = new Padding(20, 24, 20, 20)
-            };
-            sidebarPanel.Paint += (s, e) =>
-            {
-                using (Pen p = new Pen(Color.FromArgb(30, 41, 59), 1))
-                    e.Graphics.DrawLine(p, sidebarPanel.Width - 1, 0, sidebarPanel.Width - 1, sidebarPanel.Height);
-            };
-            Controls.Add(sidebarPanel);
-
-            // Brand Logo + Title in Sidebar
-            PictureBox picLogo = new PictureBox
-            {
-                Location = new Point(22, 22),
-                Size = new Size(44, 44),
-                SizeMode = PictureBoxSizeMode.Zoom,
-                BackColor = Color.Transparent
-            };
-            try
-            {
-                Icon exeIco = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (exeIco != null) picLogo.Image = exeIco.ToBitmap();
-            }
-            catch { }
-            sidebarPanel.Controls.Add(picLogo);
-
-            Label lblBrand = new Label
-            {
-                Text = "ZYNTHSTACK",
-                Location = new Point(74, 22),
-                Size = new Size(155, 24),
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
-                ForeColor = AccentCyan
-            };
-            Label lblVer = new Label
-            {
-                Text = "Launchpad 2.6",
-                Location = new Point(75, 45),
-                Size = new Size(155, 18),
-                Font = new Font("Segoe UI", 8.5f),
-                ForeColor = TextMuted
-            };
-            sidebarPanel.Controls.Add(lblBrand);
-            sidebarPanel.Controls.Add(lblVer);
-
-            string[] stepTitles = {
-                "1.  Welcome & System Check",
-                "2.  License Agreement",
-                "3.  Destination & Stack",
-                "4.  Install & Verify"
-            };
-            for (int i = 0; i < 4; i++)
-            {
-                stepNavLabels[i] = new Label
-                {
-                    Text = stepTitles[i],
-                    Location = new Point(16, 108 + i * 44),
-                    Size = new Size(212, 34),
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
-                    Padding = new Padding(10, 0, 0, 0),
-                    ForeColor = TextMuted,
-                    BackColor = Color.Transparent
-                };
-                sidebarPanel.Controls.Add(stepNavLabels[i]);
-            }
-
-            Label lblFooterNote = new Label
-            {
-                Text = "Self-Contained Portable Runtime\nApache 2.4 • PHP 8.2 • MariaDB\nVC++ x64 Runtime Bundled",
-                Location = new Point(20, 485),
-                Size = new Size(205, 65),
-                Font = new Font("Segoe UI", 8.2f),
-                ForeColor = Color.FromArgb(100, 116, 139)
-            };
-            sidebarPanel.Controls.Add(lblFooterNote);
-
-            // Right Main Content Area
-            contentPanel = new Panel
-            {
-                Dock = DockStyle.Fill,
-                BackColor = BgMain,
-                Padding = new Padding(28)
-            };
-            Controls.Add(contentPanel);
-            contentPanel.BringToFront();
-
-            BuildStep1();
-            BuildStep2();
-            BuildStep3();
-            BuildStep4();
-        }
-
-        private Panel CreateCard(int x, int y, int w, int h)
-        {
-            Panel p = new Panel
-            {
-                Location = new Point(x, y),
-                Size = new Size(w, h),
-                BackColor = BgCard
-            };
-            p.Paint += (s, e) =>
-            {
-                using (Pen pen = new Pen(Color.FromArgb(35, 50, 78), 1))
-                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
-            };
-            return p;
-        }
-
-        private Button CreateStyledButton(string text, Point loc, Size sz, Color bg, Color fg)
-        {
-            Button b = new Button
-            {
-                Text = text,
-                Location = loc,
-                Size = sz,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = bg,
-                ForeColor = fg,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            b.FlatAppearance.BorderSize = 0;
-            return b;
-        }
-
-        private void BuildStep1()
-        {
-            Panel p = new Panel { Dock = DockStyle.Fill, BackColor = BgMain };
-            stepPanels[0] = p;
-            contentPanel.Controls.Add(p);
-
-            p.Controls.Add(new Label
-            {
-                Text = "Welcome to ZynthStack Launchpad",
-                Location = new Point(6, 6),
-                Size = new Size(600, 32),
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
-                ForeColor = TextPrimary
-            });
-            p.Controls.Add(new Label
-            {
-                Text = "This wizard installs a complete, portable local WordPress & PHP development studio onto your PC. No external XAMPP or VC++ downloads required.",
-                Location = new Point(8, 44),
-                Size = new Size(595, 42),
-                Font = new Font("Segoe UI", 9.5f),
-                ForeColor = TextMuted
-            });
-
-            Panel card = CreateCard(8, 98, 595, 290);
-            p.Controls.Add(card);
-
-            card.Controls.Add(new Label
-            {
-                Text = "PRE-FLIGHT SYSTEM DIAGNOSTICS",
-                Location = new Point(18, 16),
-                Size = new Size(540, 22),
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                ForeColor = AccentCyan
-            });
-
-            lblSysOs = new Label { Location = new Point(18, 54), Size = new Size(555, 28), ForeColor = TextPrimary, Font = new Font("Segoe UI", 9.5f) };
-            lblSysRuntime = new Label { Location = new Point(18, 96), Size = new Size(555, 28), ForeColor = TextPrimary, Font = new Font("Segoe UI", 9.5f) };
-            lblSysDisk = new Label { Location = new Point(18, 138), Size = new Size(555, 28), ForeColor = TextPrimary, Font = new Font("Segoe UI", 9.5f) };
-            lblSysPorts = new Label { Location = new Point(18, 180), Size = new Size(555, 42), ForeColor = TextPrimary, Font = new Font("Segoe UI", 9.5f) };
-
-            card.Controls.AddRange(new Control[] { lblSysOs, lblSysRuntime, lblSysDisk, lblSysPorts });
-
-            btnStep1Next = CreateStyledButton("Continue to License  →", new Point(413, 470), new Size(190, 40), AccentBlue, Color.White);
-            btnStep1Next.Click += (s, e) => ShowStep(1);
-            p.Controls.Add(btnStep1Next);
-        }
-
-        private void BuildStep2()
-        {
-            Panel p = new Panel { Dock = DockStyle.Fill, BackColor = BgMain };
-            stepPanels[1] = p;
-            contentPanel.Controls.Add(p);
-
-            p.Controls.Add(new Label
-            {
-                Text = "License Agreement & Activation",
-                Location = new Point(6, 6),
-                Size = new Size(595, 32),
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
-                ForeColor = TextPrimary
-            });
-            p.Controls.Add(new Label
-            {
-                Text = "Please review the End User License Agreement and verify your Enterprise License Key.",
-                Location = new Point(8, 42),
-                Size = new Size(595, 24),
-                Font = new Font("Segoe UI", 9.5f),
-                ForeColor = TextMuted
-            });
-
-            rtbLicense = new RichTextBox
-            {
-                Location = new Point(8, 76),
-                Size = new Size(595, 235),
-                BackColor = BgCard,
-                ForeColor = Color.FromArgb(203, 213, 225),
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 9f),
-                ReadOnly = true,
-                Text = LICENSE_TEXT
-            };
-            p.Controls.Add(rtbLicense);
-
-            Panel keyCard = CreateCard(8, 324, 595, 86);
-            p.Controls.Add(keyCard);
-            keyCard.Controls.Add(new Label
-            {
-                Text = "Enterprise License Key:",
-                Location = new Point(14, 12),
-                Size = new Size(170, 20),
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = TextPrimary
-            });
-            txtLicenseKey = new TextBox
-            {
-                Location = new Point(14, 38),
-                Size = new Size(340, 28),
-                BackColor = Color.FromArgb(10, 16, 30),
-                ForeColor = AccentCyan,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 10.5f, FontStyle.Bold),
-                Text = "ZYNTH-ENT25-2026-LOCAL"
-            };
-            txtLicenseKey.TextChanged += (s, e) => UpdateLicenseStepState();
-            keyCard.Controls.Add(txtLicenseKey);
-
-            lblLicenseStatus = new Label
-            {
-                Text = "✓ Enterprise License Verified",
-                Location = new Point(366, 40),
-                Size = new Size(215, 24),
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = AccentGreen
-            };
-            keyCard.Controls.Add(lblLicenseStatus);
-
-            chkAcceptLicense = new CheckBox
-            {
-                Text = "I have read and accept the ZynthStack Launchpad License Agreement.",
-                Location = new Point(10, 422),
-                Size = new Size(590, 26),
-                ForeColor = TextPrimary,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
-            };
-            chkAcceptLicense.CheckedChanged += (s, e) => UpdateLicenseStepState();
-            p.Controls.Add(chkAcceptLicense);
-
-            btnStep2Back = CreateStyledButton("←  Back", new Point(8, 470), new Size(120, 40), Color.FromArgb(30, 41, 59), TextPrimary);
-            btnStep2Back.Click += (s, e) => ShowStep(0);
-            btnStep2Next = CreateStyledButton("Accept & Continue  →", new Point(413, 470), new Size(190, 40), AccentBlue, Color.White);
-            btnStep2Next.Enabled = false;
-            btnStep2Next.BackColor = Color.FromArgb(30, 58, 138);
-            btnStep2Next.Click += (s, e) => ShowStep(2);
-
-            p.Controls.Add(btnStep2Back);
-            p.Controls.Add(btnStep2Next);
-        }
-
-        private void UpdateLicenseStepState()
-        {
-            string k = (txtLicenseKey.Text ?? "").Trim().ToUpperInvariant();
-            bool keyValid = k.StartsWith("ZYNTH-") && k.Length >= 12;
-            lblLicenseStatus.Text = keyValid ? "✓ Enterprise License Verified" : "✕ Enter a valid ZYNTH-... key";
-            lblLicenseStatus.ForeColor = keyValid ? AccentGreen : Color.FromArgb(248, 113, 113);
-
-            bool ok = chkAcceptLicense.Checked && keyValid;
-            btnStep2Next.Enabled = ok;
-            btnStep2Next.BackColor = ok ? AccentBlue : Color.FromArgb(30, 58, 138);
-        }
-
-        private void BuildStep3()
-        {
-            Panel p = new Panel { Dock = DockStyle.Fill, BackColor = BgMain };
-            stepPanels[2] = p;
-            contentPanel.Controls.Add(p);
-
-            p.Controls.Add(new Label
-            {
-                Text = "Destination Folder & Components",
-                Location = new Point(6, 6),
-                Size = new Size(595, 32),
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
-                ForeColor = TextPrimary
-            });
-            p.Controls.Add(new Label
-            {
-                Text = "Choose where to install ZynthStack Launchpad. Paths and ports are set for you.",
-                Location = new Point(8, 42),
-                Size = new Size(595, 24),
-                Font = new Font("Segoe UI", 9.5f),
-                ForeColor = TextMuted
-            });
-
-            Panel pathCard = CreateCard(8, 78, 595, 96);
-            p.Controls.Add(pathCard);
-            pathCard.Controls.Add(new Label
-            {
-                Text = "Installation Directory",
-                Location = new Point(16, 12),
-                Size = new Size(300, 20),
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = AccentCyan
-            });
-            txtInstallDir = new TextBox
-            {
-                Location = new Point(16, 40),
-                Size = new Size(445, 28),
-                BackColor = Color.FromArgb(10, 16, 30),
-                ForeColor = TextPrimary,
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Segoe UI", 10f),
-                Text = @"C:\ZynthStack"
-            };
-            btnBrowseDir = CreateStyledButton("Browse...", new Point(472, 38), new Size(106, 30), Color.FromArgb(30, 41, 59), TextPrimary);
-            btnBrowseDir.Click += (s, e) =>
-            {
-                using (FolderBrowserDialog fbd = new FolderBrowserDialog())
-                {
-                    fbd.Description = "Select destination folder for ZynthStack Launchpad 2.6 Enterprise";
-                    fbd.SelectedPath = txtInstallDir.Text;
-                    if (fbd.ShowDialog() == DialogResult.OK)
+                    try
                     {
-                        string sel = fbd.SelectedPath.TrimEnd('\\');
-                        txtInstallDir.Text = sel.EndsWith("ZynthStack", StringComparison.OrdinalIgnoreCase) ? sel : Path.Combine(sel, "ZynthStack");
+                        string f = Path.Combine(Environment.GetFolderPath(sf), lnk);
+                        if (!File.Exists(f)) continue;
+                        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                        dirs.Add(Path.GetDirectoryName((string)shell.CreateShortcut(f).TargetPath));
                     }
+                    catch { }
                 }
-            };
-            pathCard.Controls.Add(txtInstallDir);
-            pathCard.Controls.Add(btnBrowseDir);
-
-            Panel compCard = CreateCard(8, 190, 595, 240);
-            p.Controls.Add(compCard);
-            compCard.Controls.Add(new Label
-            {
-                Text = "BUNDLED COMPONENTS",
-                Location = new Point(16, 14),
-                Size = new Size(300, 20),
-                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-                ForeColor = AccentCyan
-            });
-
-            chkCompCore = new CheckBox { Text = "Core Stack: Apache 2.4 + PHP 8.3 + MariaDB 11.4 LTS + VC++ Portable Runtime (Required)", Location = new Point(18, 44), Size = new Size(560, 24), Checked = true, Enabled = false, ForeColor = TextPrimary };
-            chkCompPhpMyAdmin = new CheckBox { Text = "phpMyAdmin Database Studio", Location = new Point(18, 76), Size = new Size(560, 24), Checked = true, ForeColor = TextPrimary };
-            chkCompWpCache = new CheckBox { Text = "WordPress Offline Core Archive (Instant offline project creation)", Location = new Point(18, 108), Size = new Size(560, 24), Checked = true, ForeColor = TextPrimary };
-            chkCompShortcuts = new CheckBox { Text = "Create Desktop & Start Menu Shortcuts (Transparent Circular Logo)", Location = new Point(18, 140), Size = new Size(560, 24), Checked = true, ForeColor = TextPrimary };
-
-            // Opt-in only (unchecked by default). Windows shows its own admin (UAC) prompt before
-            // anything changes. Skipping Defender's real-time scan of the install folder is what
-            // removes most of the remaining first-visit delay on WordPress sites.
-            chkDefenderExclusion = new CheckBox { Text = "Faster sites: exclude the install folder from Windows Defender scanning (asks for admin)", Location = new Point(18, 172), Size = new Size(560, 24), Checked = false, ForeColor = TextPrimary };
-
-            lblPortSummary = new Label
-            {
-                Location = new Point(18, 204),
-                Size = new Size(560, 24),
-                ForeColor = AccentGreen,
-                Font = new Font("Segoe UI", 9f, FontStyle.Bold)
-            };
-            compCard.Controls.AddRange(new Control[] { chkCompCore, chkCompPhpMyAdmin, chkCompWpCache, chkCompShortcuts, chkDefenderExclusion, lblPortSummary });
-
-            chkTelemetryConsent = new CheckBox
-            {
-                Text = "Help improve ZynthStack Launchpad by sharing anonymous app version, crash, and basic system telemetry (no personal files, site data, or passwords are ever sent).",
-                Location = new Point(10, 434),
-                Size = new Size(595, 34),
-                Checked = true,
-                ForeColor = TextMuted,
-                Font = new Font("Segoe UI", 8.5f)
-            };
-            p.Controls.Add(chkTelemetryConsent);
-
-            btnStep3Back = CreateStyledButton("←  Back", new Point(8, 470), new Size(120, 40), Color.FromArgb(30, 41, 59), TextPrimary);
-            btnStep3Back.Click += (s, e) => ShowStep(1);
-            btnStartInstall = CreateStyledButton("Install Now  →", new Point(403, 470), new Size(200, 40), AccentGreen, Color.FromArgb(6, 20, 14));
-            btnStartInstall.Click += async (s, e) => { ShowStep(3); await RunInstallationAsync(); };
-
-            p.Controls.Add(btnStep3Back);
-            p.Controls.Add(btnStartInstall);
+            dirs.AddRange(new[] { "C:\\ZynthStack", "C:\\Zynth_Stack", "C:\\Orion_Studio" });
+            return dirs.FirstOrDefault(d => !string.IsNullOrEmpty(d) && IsLaunchpad(d));
         }
 
-        private void BuildStep4()
-        {
-            Panel p = new Panel { Dock = DockStyle.Fill, BackColor = BgMain };
-            stepPanels[3] = p;
-            contentPanel.Controls.Add(p);
-
-            p.Controls.Add(new Label
-            {
-                Text = "Installing ZynthStack Launchpad",
-                Location = new Point(6, 6),
-                Size = new Size(595, 32),
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
-                ForeColor = TextPrimary
-            });
-
-            lblInstallStatus = new Label
-            {
-                Text = "Preparing runtime extraction...",
-                Location = new Point(8, 52),
-                Size = new Size(510, 22),
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                ForeColor = AccentCyan
-            };
-            lblInstallPct = new Label
-            {
-                Text = "0%",
-                Location = new Point(525, 52),
-                Size = new Size(78, 22),
-                TextAlign = ContentAlignment.MiddleRight,
-                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
-                ForeColor = TextPrimary
-            };
-            progressBar = new GradientProgressBar
-            {
-                Location = new Point(8, 80),
-                Size = new Size(595, 14)
-            };
-            p.Controls.Add(lblInstallStatus);
-            p.Controls.Add(lblInstallPct);
-            p.Controls.Add(progressBar);
-
-            txtInstallLog = new TextBox
-            {
-                Location = new Point(8, 112),
-                Size = new Size(595, 336),
-                Multiline = true,
-                ScrollBars = ScrollBars.Vertical,
-                ReadOnly = true,
-                BackColor = Color.FromArgb(6, 10, 19),
-                ForeColor = Color.FromArgb(148, 163, 184),
-                BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 8.8f)
-            };
-            p.Controls.Add(txtInstallLog);
-
-            btnLaunchApp = CreateStyledButton("🚀  Launch Now", new Point(383, 470), new Size(220, 40), AccentGreen, Color.FromArgb(6, 20, 14));
-            btnLaunchApp.Visible = false;
-            btnLaunchApp.Click += (s, e) =>
-            {
-                string exe = Path.Combine(txtInstallDir.Text.Trim(), "ZynthStack.exe");
-                if (File.Exists(exe))
-                {
-                    Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = txtInstallDir.Text.Trim(), UseShellExecute = true });
-                }
-                Close();
-            };
-
-            btnFinishClose = CreateStyledButton("Close", new Point(268, 470), new Size(105, 40), Color.FromArgb(30, 41, 59), TextPrimary);
-            btnFinishClose.Visible = false;
-            btnFinishClose.Click += (s, e) => Close();
-
-            p.Controls.Add(btnLaunchApp);
-            p.Controls.Add(btnFinishClose);
-        }
-
-        private void ShowStep(int idx)
-        {
-            currentStep = idx;
-            for (int i = 0; i < 4; i++)
-            {
-                stepPanels[i].Visible = (i == idx);
-                if (i == idx)
-                {
-                    stepNavLabels[i].ForeColor = AccentCyan;
-                    stepNavLabels[i].BackColor = Color.FromArgb(20, 32, 56);
-                    stepNavLabels[i].Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-                }
-                else if (i < idx)
-                {
-                    stepNavLabels[i].ForeColor = AccentGreen;
-                    stepNavLabels[i].BackColor = Color.Transparent;
-                    stepNavLabels[i].Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-                }
-                else
-                {
-                    stepNavLabels[i].ForeColor = TextMuted;
-                    stepNavLabels[i].BackColor = Color.Transparent;
-                    stepNavLabels[i].Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-                }
-            }
-        }
-
-        private bool IsPortFree(int port)
+        public static bool IsLaunchpad(string dir)
         {
             try
             {
-                TcpListener l = new TcpListener(IPAddress.Loopback, port);
-                l.Start();
-                l.Stop();
-                return true;
+                return Directory.Exists(dir) && (File.Exists(Path.Combine(dir, "zynth_license.json")) ||
+                    (Directory.Exists(Path.Combine(dir, "mysql", "data")) && Directory.Exists(Path.Combine(dir, "htdocs", "zynth"))));
             }
             catch { return false; }
         }
 
-        private void RunPreFlightChecks()
+        // null = the folder can be used, otherwise a sentence for the person
+        public static string CheckFolder(string dir)
         {
-            bool is64 = Environment.Is64BitOperatingSystem;
-            lblSysOs.Text = (is64 ? "✓  " : "⚠  ") + "Operating System: Windows " + (is64 ? "x64 (Compatible)" : "x86");
-            lblSysOs.ForeColor = is64 ? AccentGreen : Color.FromArgb(251, 191, 36);
-
-            lblSysRuntime.Text = "✓  Portable VC++ Runtime (vcruntime140 / msvcp140): Bundled Inside Installer";
-            lblSysRuntime.ForeColor = AccentGreen;
-
+            if (string.IsNullOrWhiteSpace(dir)) return "Please choose a folder.";
+            string full;
             try
             {
-                DriveInfo di = new DriveInfo("C");
-                double freeGb = di.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0);
-                lblSysDisk.Text = string.Format("✓  Available Disk Space on C:\\: {0:N1} GB (Requires ~450 MB)", freeGb);
-                lblSysDisk.ForeColor = freeGb > 1.0 ? AccentGreen : Color.FromArgb(251, 191, 36);
+                if (!Regex.IsMatch(dir, @"^[A-Za-z]:\\")) return "Please write the whole path, for example C:\\ZynthStack.";
+                full = Path.GetFullPath(dir).TrimEnd('\\');
+            }
+            catch { return "This folder name does not work. Please choose another one."; }
+            if (full.Length <= 2) return "Please choose a folder, not the whole drive.";
+            if (IsLaunchpad(full)) return null;
+            if (!Regex.IsMatch(full, @"^[A-Za-z]:[\\A-Za-z0-9._\-]+$")) return "Please use a folder without spaces or special letters, for example C:\\ZynthStack.";
+            if (full.Length > 60) return "This path is too long. Please choose a shorter one.";
+            string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows), pf = Path.GetPathRoot(win) + "Program Files";
+            if (full.StartsWith(win, StringComparison.OrdinalIgnoreCase) || full.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) return "Windows protects this folder. Please choose another one, for example C:\\ZynthStack.";
+            try
+            {
+                DriveInfo d = new DriveInfo(full.Substring(0, 1));
+                if (!d.IsReady) return "This drive is not ready.";
+                if (d.AvailableFreeSpace < 1500L * 1024 * 1024) return "There is not enough free space on this drive. Launchpad needs 1.5 GB.";
+                if (Directory.Exists(full) && Directory.EnumerateFileSystemEntries(full).Any()) return "This folder already has other files in it. Please choose an empty or new folder.";
+                bool isNew = !Directory.Exists(full);
+                Directory.CreateDirectory(full);
+                string t = Path.Combine(full, "write-test.tmp");
+                File.WriteAllText(t, "x");
+                File.Delete(t);
+                if (isNew) Directory.Delete(full);
+            }
+            catch { return "Launchpad may not write into this folder. Please choose another one."; }
+            return null;
+        }
+
+        public void Install(string targetDir)
+        {
+            targetDir = Path.GetFullPath(targetDir).TrimEnd('\\');
+            bool isUpgrade = IsLaunchpad(targetDir);
+            setAside.Clear();
+            safetyCopy = null;
+            databaseTouched = false;
+            movedFrom = movedTo = 0;
+            if (isUpgrade)
+            {
+                LoadExistingPortsIfPresent(targetDir);
+                SetProgress(2, "Closing Launchpad");
+                LogLine("Launchpad found in " + targetDir + ". Your websites, databases and settings stay.");
+                StopOwnPrograms(targetDir);
+                SetProgress(5, "Making a safety copy of your databases");
+                CopyDatabases(targetDir);
+            }
+            Directory.CreateDirectory(targetDir);
+            try
+            {
+                if (isUpgrade)
+                {
+                    SetProgress(9, "Removing the old program files");
+                    SetOldProgramAside(targetDir);
+                }
+                InstallFiles(targetDir, isUpgrade);
             }
             catch
             {
-                lblSysDisk.Text = "✓  Disk Check: Ready";
+                if (isUpgrade) Undo(targetDir);
+                throw;
             }
-
-            allocatedHttpPort = IsPortFree(80) ? 80 : 8080;
-            while (allocatedHttpPort != 80 && !IsPortFree(allocatedHttpPort) && allocatedHttpPort < 8120) allocatedHttpPort++;
-
-            allocatedMysqlPort = IsPortFree(3306) ? 3306 : 3307;
-            while (!IsPortFree(allocatedMysqlPort) && allocatedMysqlPort < 3350) allocatedMysqlPort++;
-
-            string portTxt = string.Format("✓  Auto-Allocated Ports: Apache HTTP = {0}   •   MariaDB = {1}", allocatedHttpPort, allocatedMysqlPort);
-            lblSysPorts.Text = portTxt;
-            lblSysPorts.ForeColor = AccentGreen;
-            lblPortSummary.Text = portTxt;
+            if (isUpgrade)
+            {
+                SetProgress(97, "Cleaning up");
+                foreach (string o in Directory.GetDirectories(targetDir, "old-program-*")) { try { DeleteTree(o); } catch { LogLine("Some old files could not be deleted: " + o); } }
+                LogLine("The old program files are gone. Your websites, databases, backups and settings are still there.");
+            }
+            if (Defender)
+            {
+                SetProgress(98, "Waiting for your answer to the Windows question");
+                AddDefenderExclusion(targetDir);
+            }
+            if (Shortcuts)
+            {
+                SetProgress(99, "Creating shortcuts");
+                CreateShortcuts(targetDir);
+            }
+            SetProgress(100, "Ready");
+            LogLine("Finished.");
         }
 
-        private void LogLine(string msg)
+        private void InstallFiles(string targetDir, bool isUpgrade)
         {
-            if (InvokeRequired)
-            {
-                BeginInvoke((Action)(() => LogLine(msg)));
-                return;
-            }
-            txtInstallLog.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + "\r\n");
-        }
-
-        private void SetProgress(int pct, string status)
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke((Action)(() => SetProgress(pct, status)));
-                return;
-            }
-            progressBar.Value = pct;
-            lblInstallPct.Text = pct + "%";
-            lblInstallStatus.Text = status;
-        }
-
-        private async Task RunInstallationAsync()
-        {
-            string targetDir = txtInstallDir.Text.Trim();
-            if (string.IsNullOrEmpty(targetDir))
-            {
-                MessageBox.Show("Please specify a valid installation path.", "Invalid Path", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                ShowStep(2);
-                return;
-            }
-
+            SetProgress(10, "Unpacking");
+            string tempZip = Path.Combine(Path.GetTempPath(), "zynth_payload_" + Guid.NewGuid().ToString("N") + ".zip");
             try
             {
-                bool isUpgrade = Directory.Exists(targetDir) && (
-                    File.Exists(Path.Combine(targetDir, "zynth_license.json")) ||
-                    File.Exists(Path.Combine(targetDir, "config.json")) ||
-                    Directory.Exists(Path.Combine(targetDir, "mysql", "data"))
-                );
-
-                if (isUpgrade)
+                using (Stream res = Assembly.GetExecutingAssembly().GetManifestResourceStream("zynth_payload.zip"))
                 {
-                    LoadExistingPortsIfPresent(targetDir);
-                    SetProgress(3, "Stopping running ZynthStack Launchpad services for safe upgrade...");
-                    LogLine("Existing ZynthStack Launchpad detected. Upgrade-Safe Mode enabled (databases, projects & settings preserved).");
-                    await Task.Run(() => StopRunningProcessesInDir(targetDir));
-                    LogLine("Preserved ports: HTTP=" + allocatedHttpPort + ", MariaDB=" + allocatedMysqlPort);
+                    if (res == null) throw new Exception("This installer is not complete. Please download it again.");
+                    using (FileStream fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write)) res.CopyTo(fs);
                 }
+                Unpack(tempZip, targetDir, isUpgrade);
+                if (isUpgrade) BringBackOwnServerFiles(targetDir);
+            }
+            finally { try { File.Delete(tempZip); } catch { } }
+            LogLine("All files are in place.");
 
-                SetProgress(5, "Creating installation directory...");
-                LogLine("Target installation directory: " + targetDir);
-                Directory.CreateDirectory(targetDir);
+            SetProgress(84, "Setting up the servers");
+            ConfigureRuntimeFiles(targetDir, isUpgrade);
+            LogLine("Web server port " + allocatedHttpPort + ", database port " + allocatedMysqlPort + ".");
 
-                string tempZip = Path.Combine(Path.GetTempPath(), "zynth_payload_" + Guid.NewGuid().ToString("N") + ".zip");
-                SetProgress(10, "Unpacking embedded runtime archive...");
-                LogLine("Extracting embedded zynth_payload.zip...");
+            UTF8Encoding utf = new UTF8Encoding(false);
+            string now = DateTime.UtcNow.ToString("o");
+            File.WriteAllText(Path.Combine(targetDir, "zynth_version.json"), "{\r\n  \"version\": \"" + InstallerVersion + "\",\r\n  \"edition\": \"Launchpad\",\r\n  \"updated_at\": \"" + now + "\"\r\n}", utf);
+            // not a key: the program only looks whether this file exists
+            string mark = Path.Combine(targetDir, "zynth_license.json");
+            if (!File.Exists(mark)) File.WriteAllText(mark, "{\r\n  \"edition\": \"Launchpad\",\r\n  \"installed_at\": \"" + now + "\"\r\n}", utf);
+            WriteIntegrityManifest(targetDir);
 
-                await Task.Run(() =>
+            SetProgress(90, "Checking the servers");
+            VerifyBinaries(targetDir);
+            SetProgress(92, isUpgrade ? "Starting your databases" : "Starting the database");
+            CheckDatabase(targetDir, isUpgrade);
+        }
+
+        // ---------- clean update: the old program goes, everything the person made stays ----------
+
+        private readonly List<KeyValuePair<string, string>> setAside = new List<KeyValuePair<string, string>>();   // where it was, where it is now
+        private string safetyCopy;
+        private bool databaseTouched;
+        private int movedFrom, movedTo;
+
+        // Only this fixed list is the program. Whatever is not on it is never touched: websites in htdocs,
+        // mysql\data, backups, saved themes and plugins, exports, settings, and folders we do not know.
+        private static IEnumerable<string> ProgramParts(string root)
+        {
+            foreach (string d in new[] { "apache", "php", "scripts", "htdocs\\phpmyadmin", "htdocs\\zynth\\img" }) yield return d;
+            string mysql = Path.Combine(root, "mysql"), app = Path.Combine(root, "htdocs", "zynth");
+            if (Directory.Exists(mysql))
+                foreach (string e in Directory.GetFileSystemEntries(mysql))
+                    if (!Path.GetFileName(e).StartsWith("data", StringComparison.OrdinalIgnoreCase)) yield return "mysql\\" + Path.GetFileName(e);
+            if (Directory.Exists(app))
+                foreach (string f in new[] { "index.php", "prism.css", "favicon.ico" }) yield return "htdocs\\zynth\\" + f;
+            foreach (string f in new[] { "ZynthStack.exe", "app.ico", "zynth_icon.ico", "zynth_logo.ico", "zynth_logo_v2.ico", "launch_hub.vbs", "open_foreground.vbs", "start_silent.vbs", "stop_silent.vbs", "Run_Zynth_Stack.bat", "Install_Zynth_Stack.bat", "setup_post_install.bat", "LICENSE.md", "NOTICE.md", "zynth_version.json", "integrity_manifest.json" }) yield return f;
+        }
+
+        private void SetOldProgramAside(string root)
+        {
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss"), old = Path.Combine(root, "old-program-" + stamp), keep = Path.Combine(root, "backups", "settings-before-" + InstallerVersion + "-" + stamp);
+            // settings somebody may have changed by hand
+            foreach (string f in new[] { "php\\php.ini", "mysql\\my.ini", "mysql\\bin\\my.ini", "apache\\conf\\httpd.conf", "htdocs\\phpmyadmin\\config.inc.php", "config.json" })
+            {
+                string a = Path.Combine(root, f), b = Path.Combine(keep, f.Replace('\\', '_'));
+                if (!File.Exists(a)) continue;
+                Directory.CreateDirectory(keep);
+                File.Copy(a, b, true);
+            }
+            foreach (string part in ProgramParts(root).ToList())
+            {
+                string from = Path.Combine(root, part), to = Path.Combine(old, part);
+                if (!Directory.Exists(from) && !File.Exists(from)) continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(to));
+                for (int attempt = 1; ; attempt++)
                 {
-                    Assembly asm = Assembly.GetExecutingAssembly();
-                    using (Stream res = asm.GetManifestResourceStream("zynth_payload.zip"))
+                    try { if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to); break; }
+                    catch (Exception ex)
                     {
-                        if (res == null) throw new Exception("Embedded runtime payload (zynth_payload.zip) is missing.");
-                        using (FileStream fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write))
-                            res.CopyTo(fs);
+                        if (!(ex is IOException) && !(ex is UnauthorizedAccessException)) throw;
+                        if (attempt == 8) throw new Exception("Another program still uses this part of Launchpad: " + from + ". Please close it, or restart the PC, and try again.");
+                        Thread.Sleep(600);
                     }
-                });
-
-                bool includePma = chkCompPhpMyAdmin.Checked;
-                bool includeWp = chkCompWpCache.Checked;
-
-                await Task.Run(() =>
-                {
-                    using (ZipArchive archive = ZipFile.OpenRead(tempZip))
-                    {
-                        int total = archive.Entries.Count;
-                        int count = 0;
-                        string fullRoot = Path.GetFullPath(targetDir);
-                        foreach (ZipArchiveEntry entry in archive.Entries)
-                        {
-                            count++;
-                            string norm = entry.FullName.Replace('/', '\\');
-                            if (!includePma && norm.StartsWith("htdocs\\phpmyadmin\\", StringComparison.OrdinalIgnoreCase)) continue;
-                            if (!includeWp && norm.Equals("htdocs\\wordpress-latest.zip", StringComparison.OrdinalIgnoreCase)) continue;
-
-                            string destPath = Path.GetFullPath(Path.Combine(targetDir, norm));
-                            if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase)) continue;
-
-                            if (isUpgrade && ShouldPreserveOnUpgrade(norm, destPath))
-                            {
-                                continue;
-                            }
-
-                            if (string.IsNullOrEmpty(entry.Name))
-                            {
-                                Directory.CreateDirectory(destPath);
-                            }
-                            else
-                            {
-                                Directory.CreateDirectory(Path.GetDirectoryName(destPath));
-                                entry.ExtractToFile(destPath, true);
-                            }
-
-                            if (count % 80 == 0 || count == total)
-                            {
-                                int pct = 15 + (int)((count / (double)Math.Max(1, total)) * 68);
-                                SetProgress(Math.Min(83, pct), string.Format("Extracting runtime files ({0}/{1})...", count, total));
-                            }
-                        }
-                    }
-                    if (File.Exists(tempZip)) File.Delete(tempZip);
-                });
-
-                LogLine("Runtime extraction complete.");
-                SetProgress(86, "Rewriting Apache, PHP 8.3, MariaDB 11.4 & ZynthStack Launchpad paths...");
-                await Task.Run(() => ConfigureRuntimeFiles(targetDir, isUpgrade));
-                LogLine("Configured Apache HTTP port " + allocatedHttpPort + " and MariaDB port " + allocatedMysqlPort + ".");
-
-                string verJson = string.Format(
-                    "{{\r\n  \"version\": \"{0}\",\r\n  \"edition\": \"v2.6 Enterprise\",\r\n  \"updated_at\": \"{1}\"\r\n}}",
-                    InstallerVersion, DateTime.UtcNow.ToString("o")
-                );
-                File.WriteAllText(Path.Combine(targetDir, "zynth_version.json"), verJson, new UTF8Encoding(false));
-                LogLine("Stamped installed version manifest: v" + InstallerVersion);
-
-                // Generate random, non-reversible Install ID (no Windows hostname stored)
-                string idFile = Path.Combine(targetDir, "zynth_device_id.txt");
-                if (!File.Exists(idFile) || string.IsNullOrWhiteSpace(File.ReadAllText(idFile, Encoding.UTF8)))
-                {
-                    File.WriteAllText(idFile, Guid.NewGuid().ToString("N"), new UTF8Encoding(false));
                 }
+                setAside.Add(new KeyValuePair<string, string>(from, to));
+            }
+            LogLine("The old program files are out of the way. Copies of its settings: " + keep);
+        }
 
-                // Persist telemetry opt-in preference to htdocs\zynth\zynth_settings.json
+        // own certificates and server settings, and the list of ports of the websites
+        private void BringBackOwnServerFiles(string root)
+        {
+            string conf = Path.Combine(root, "apache", "conf"), old = setAside.Where(p => p.Key.Equals(Path.Combine(root, "apache"), StringComparison.OrdinalIgnoreCase)).Select(p => Path.Combine(p.Value, "conf")).FirstOrDefault();
+            if (old == null || !Directory.Exists(old)) return;
+            foreach (string f in Directory.GetFiles(old, "*", SearchOption.AllDirectories))
+            {
+                string to = conf + f.Substring(old.Length);
+                bool ports = Path.GetFileName(f).Equals("httpd-zynth-vhosts.conf", StringComparison.OrdinalIgnoreCase);
+                if (File.Exists(to) && !ports) continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(to));
+                File.Copy(f, to, true);
+            }
+        }
+
+        // Puts everything back as it was before the update.
+        private void Undo(string root)
+        {
+            LogLine("The update did not work. Everything goes back to how it was.");
+            try { ZynthDb.Stop(root, 30); } catch { }
+            if (movedTo > 0) ZynthDb.ChangePort(root, movedTo, movedFrom);
+            string rep = Path.Combine(root, "mysql", "repair");
+            if (Directory.Exists(rep) && !setAside.Any(p => p.Key.Equals(rep, StringComparison.OrdinalIgnoreCase))) { try { DeleteTree(rep); } catch { } }
+            for (int i = setAside.Count - 1; i >= 0; i--)
+            {
+                KeyValuePair<string, string> p = setAside[i];
                 try
                 {
-                    string zynthDir = Path.Combine(targetDir, "htdocs", "zynth");
-                    Directory.CreateDirectory(zynthDir);
-                    string settingsPath = Path.Combine(zynthDir, "zynth_settings.json");
-                    string optVal = (chkTelemetryConsent == null || chkTelemetryConsent.Checked) ? "1" : "0";
-                    if (File.Exists(settingsPath))
-                    {
-                        string existing = File.ReadAllText(settingsPath, Encoding.UTF8).Trim();
-                        if (Regex.IsMatch(existing, "\"telemetry_opt_in\"\\s*:\\s*\"?[01]\"?"))
-                        {
-                            existing = Regex.Replace(existing, "\"telemetry_opt_in\"\\s*:\\s*\"?[01]\"?", "\"telemetry_opt_in\": \"" + optVal + "\"");
-                        }
-                        else if (existing.EndsWith("}"))
-                        {
-                            string inner = existing.Substring(0, existing.Length - 1).TrimEnd();
-                            string sep = inner.EndsWith("{") ? "" : ",";
-                            existing = inner + sep + "\r\n  \"telemetry_opt_in\": \"" + optVal + "\"\r\n}";
-                        }
-                        File.WriteAllText(settingsPath, existing, new UTF8Encoding(false));
-                    }
-                    else
-                    {
-                        File.WriteAllText(settingsPath, "{\r\n  \"telemetry_opt_in\": \"" + optVal + "\"\r\n}", new UTF8Encoding(false));
-                    }
+                    if (Directory.Exists(p.Key)) DeleteTree(p.Key); else if (File.Exists(p.Key)) File.Delete(p.Key);
+                    if (Directory.Exists(p.Value)) Directory.Move(p.Value, p.Key); else File.Move(p.Value, p.Key);
                 }
-                catch { }
-
-                // Save Enterprise License record (anonymous install ID only, no hostname)
-                string licJson = string.Format(
-                    "{{\r\n  \"license_key\": \"{0}\",\r\n  \"edition\": \"v2.5 Enterprise\",\r\n  \"activated_at\": \"{1}\"\r\n}}",
-                    txtLicenseKey.Text.Trim(), DateTime.UtcNow.ToString("o")
-                );
-                File.WriteAllText(Path.Combine(targetDir, "zynth_license.json"), licJson, new UTF8Encoding(false));
-                LogLine("Saved Enterprise License activation record.");
-
-                WriteIntegrityManifest(targetDir);
-                LogLine("Stamped SHA-256 integrity manifest.");
-
-                // Post-install verification of PHP & Apache (off UI thread so window never freezes)
-                SetProgress(92, "Verifying portable Apache & PHP 8.3 binaries...");
-                await Task.Run(() => VerifyBinaries(targetDir));
-                if (isUpgrade)
-                {
-                    SetProgress(94, "Upgrading MariaDB system tables if needed...");
-                    await Task.Run(() => RunMariaDbUpgradeIfNeeded(targetDir));
-                }
-
-                if (chkDefenderExclusion != null && chkDefenderExclusion.Checked)
-                {
-                    SetProgress(95, "Adding Windows Defender exclusion (approve the Windows prompt)...");
-                    await Task.Run(() => AddDefenderExclusion(targetDir));
-                }
-
-                if (chkCompShortcuts.Checked)
-                {
-                    SetProgress(96, "Creating Desktop & Start Menu shortcuts...");
-                    await Task.Run(() => CreateShortcuts(targetDir));
-                    LogLine("Created Desktop and Start Menu shortcuts.");
-                }
-
-                if (isUpgrade)
-                {
-                    SetProgress(100, "Update Complete! Please restart your device before launching ZynthStack Launchpad.");
-                    lblInstallStatus.ForeColor = AccentGreen;
-                    LogLine("SUCCESS: Update verified. Please restart your Windows device before launching ZynthStack Launchpad.");
-                    btnFinishClose.Visible = true;
-                    MessageBox.Show(
-                        "ZynthStack Launchpad has been updated successfully!\r\n\r\nPlease restart your device before opening ZynthStack Launchpad to ensure all updated services and files load cleanly.",
-                        "Restart Required — ZynthStack Launchpad Update",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information
-                    );
-                }
-                else
-                {
-                    SetProgress(100, "Installation Complete! ZynthStack Launchpad 2.6 Enterprise is ready.");
-                    lblInstallStatus.ForeColor = AccentGreen;
-                    LogLine("SUCCESS: Installation verified and ready to launch.");
-                    btnLaunchApp.Visible = true;
-                    btnFinishClose.Visible = true;
-                }
+                catch (Exception ex) { LogLine("Could not put back " + p.Key + ": " + ex.Message + " It is in " + p.Value); }
+            }
+            try
+            {
+                foreach (string o in Directory.GetDirectories(root, "old-program-*"))
+                    if (!Directory.EnumerateFiles(o, "*", SearchOption.AllDirectories).Any()) DeleteTree(o);
+            }
+            catch { }
+            if (!databaseTouched || safetyCopy == null) return;
+            string data = Path.Combine(root, "mysql", "data"), tried = Path.Combine(root, "mysql", "data-tried-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            try
+            {
+                Directory.Move(data, tried);
+                CopyTree(safetyCopy, data);
+                DeleteTree(tried);
+                LogLine("Your databases are back from the safety copy.");
             }
             catch (Exception ex)
             {
-                SetProgress(100, "Installation encountered an error");
-                lblInstallStatus.ForeColor = Color.FromArgb(248, 113, 113);
-                LogLine("ERROR: " + ex.Message);
-                btnFinishClose.Visible = true;
+                try { if (Directory.Exists(tried)) { if (Directory.Exists(data)) DeleteTree(data); Directory.Move(tried, data); } } catch { }
+                LogLine("Your databases are in the safety copy: " + safetyCopy + " (" + ex.Message + ")");
             }
+        }
+
+        private static void CopyTree(string from, string to)
+        {
+            Directory.CreateDirectory(to);
+            foreach (string d in Directory.GetDirectories(from, "*", SearchOption.AllDirectories)) Directory.CreateDirectory(to + d.Substring(from.Length));
+            foreach (string f in Directory.GetFiles(from, "*", SearchOption.AllDirectories)) File.Copy(f, to + f.Substring(from.Length));
+        }
+
+        // Deletes a folder. A link inside it is removed, but never what it points to.
+        private static void DeleteTree(string dir)
+        {
+            DirectoryInfo d = new DirectoryInfo(dir);
+            if ((d.Attributes & FileAttributes.ReparsePoint) != 0) { Directory.Delete(dir, false); return; }
+            foreach (DirectoryInfo s in d.GetDirectories()) DeleteTree(s.FullName);
+            foreach (FileInfo f in d.GetFiles()) { if ((f.Attributes & FileAttributes.ReadOnly) != 0) f.Attributes = FileAttributes.Normal; f.Delete(); }
+            if ((d.Attributes & FileAttributes.ReadOnly) != 0) d.Attributes = FileAttributes.Directory;
+            for (int i = 0; ; i++) { try { Directory.Delete(dir, false); return; } catch (IOException) { if (i == 5) throw; Thread.Sleep(200); } }
+        }
+
+        private void Unpack(string zip, string targetDir, bool isUpgrade)
+        {
+            // An existing database folder is never mixed with files from the installer.
+            string data = Path.Combine(targetDir, "mysql", "data");
+            bool keepData = isUpgrade && Directory.Exists(Path.Combine(data, "mysql"));
+            // Installers up to 2.6 left out one file, so on a new PC their database never started and holds no websites.
+            if (keepData && !File.Exists(Path.Combine(data, "ib_logfile0")) &&
+                Directory.GetDirectories(data).All(d => new[] { "mysql", "performance_schema", "sys", "phpmyadmin", "test" }.Contains(Path.GetFileName(d).ToLowerInvariant())))
+            {
+                databaseTouched = true;
+                Directory.Delete(data, true);
+                keepData = false;
+                LogLine("The old database could not start and was empty. It gets a new one.");
+            }
+            string root = targetDir + "\\";
+            Directory.CreateDirectory(root);
+            using (ZipArchive archive = ZipFile.OpenRead(zip))
+            {
+                int total = archive.Entries.Count, count = 0;
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    count++;
+                    string norm = entry.FullName.Replace('/', '\\');
+                    if (keepData && norm.StartsWith("mysql\\data\\", StringComparison.OrdinalIgnoreCase)) continue;
+                    string dest = Path.GetFullPath(Path.Combine(targetDir, norm));
+                    if (!dest.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (isUpgrade && KeepOnUpgrade(norm, dest)) continue;
+                    if (string.IsNullOrEmpty(entry.Name)) { Directory.CreateDirectory(dest); continue; }
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try { entry.ExtractToFile(dest, true); break; }
+                        catch (IOException) { if (attempt == 5) throw; Thread.Sleep(700); }
+                        catch (UnauthorizedAccessException) { if (attempt == 5) throw; Thread.Sleep(700); }
+                    }
+                    if (count % 60 == 0 || count == total) SetProgress(12 + (int)(count * 70L / Math.Max(1, total)), "Copying files");
+                }
+            }
+        }
+
+        private static bool KeepOnUpgrade(string norm, string dest)
+        {
+            if (!File.Exists(dest)) return false;
+            if (norm.Equals("htdocs\\index.html", StringComparison.OrdinalIgnoreCase)) return true;   // it may be the start page of the person
+            string n = Path.GetFileName(norm).ToLowerInvariant();
+            return norm.StartsWith("htdocs\\zynth\\", StringComparison.OrdinalIgnoreCase) &&
+                (n == "zynth_settings.json" || n == "backup_config.json" || n == "zynth_ports.json" || n == "zynth_daemons.json");
+        }
+
+        private static List<Process> OwnProcesses(string targetDir, string name)
+        {
+            int self = Process.GetCurrentProcess().Id;
+            List<Process> own = new List<Process>();
+            // by name first: the same installation can be open under a second folder name
+            foreach (string n in name != null ? new[] { name } : new[] { "ZynthStack", "httpd", "mysqld", "php", "php-cgi", "mysqldump", "mysql", "pick_folder", "pick_zip" }) own.AddRange(ZynthDb.Own(targetDir, n));
+            if (name == null)
+                foreach (Process p in Process.GetProcesses())
+                {
+                    try { if (!own.Any(o => o.Id == p.Id) && p.MainModule.FileName.StartsWith(targetDir + "\\", StringComparison.OrdinalIgnoreCase)) own.Add(p); }
+                    catch { }
+                }
+            return own.Where(p => p.Id != self).ToList();
+        }
+
+        private void StopOwnPrograms(string targetDir)
+        {
+            // The window first, so that it does not start the servers again.
+            foreach (Process p in OwnProcesses(targetDir, "ZynthStack")) { try { p.Kill(); p.WaitForExit(4000); } catch { } }
+            ZynthDb.Stop(targetDir, 90);
+            foreach (Process p in OwnProcesses(targetDir, null)) { try { p.Kill(); p.WaitForExit(4000); } catch { } }
+            if (OwnProcesses(targetDir, null).Count > 0) throw new Exception("Launchpad is still open. Please close it and try again. Nothing was changed.");
+            LogLine("Launchpad is closed.");
+        }
+
+        private void CopyDatabases(string targetDir)
+        {
+            string data = Path.Combine(targetDir, "mysql", "data"), backups = Path.Combine(targetDir, "backups");
+            if (!Directory.Exists(data)) return;
+            FileInfo[] files = new DirectoryInfo(data).GetFiles("*", SearchOption.AllDirectories);
+            long size = files.Sum(f => f.Length);
+            if (new DriveInfo(targetDir.Substring(0, 1)).AvailableFreeSpace < 2 * size + 1800L * 1024 * 1024) throw new Exception("There is not enough free space for a safety copy of your databases. Please free some space and try again. Nothing was changed.");
+            Directory.CreateDirectory(backups);
+            string dest = Path.Combine(backups, "databases-before-" + InstallerVersion + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            foreach (string d in Directory.GetDirectories(data, "*", SearchOption.AllDirectories)) Directory.CreateDirectory(dest + d.Substring(data.Length));
+            foreach (FileInfo f in files)
+            {
+                string to = dest + f.FullName.Substring(data.Length);
+                Directory.CreateDirectory(Path.GetDirectoryName(to));
+                f.CopyTo(to);
+            }
+            safetyCopy = dest;
+            LogLine("Safety copy of your databases: " + dest);
+            // only the two newest safety copies stay
+            foreach (string o in Directory.GetDirectories(backups, "databases-before-*").OrderByDescending(d => Directory.GetCreationTimeUtc(d)).Skip(2)) { try { Directory.Delete(o, true); } catch { } }
+        }
+
+        // The installer only says "Ready" after the database really ran with its own settings.
+        private void CheckDatabase(string root, bool isUpgrade)
+        {
+            databaseTouched = isUpgrade;
+            ZynthDb.Result r = ZynthDb.Start(root, 600);
+            if (!r.Ok && r.OldFormat)
+            {
+                LogLine("Your databases come from an older version and were not closed properly.");
+                SetProgress(93, "Repairing your databases");
+                string detail;
+                if (!ZynthDb.RepairOldFiles(root, out detail)) throw new Exception("Your old databases could not be repaired. " + detail + " Nothing is lost: they are unchanged. Please write to support@zynthstack.com.");
+                LogLine("Your databases are repaired.");
+                r = ZynthDb.Start(root, 600);
+            }
+            if (r.OldPort > 0) { movedFrom = r.OldPort; movedTo = r.Port; LogLine("Another program uses port " + r.OldPort + ". The database uses port " + r.Port + " now."); }
+            if (!r.Ok) throw new Exception(r.Message + (isUpgrade ? " Launchpad is as it was before the update. Your websites and databases are unchanged." : ""));
+            allocatedMysqlPort = r.Port;
+            LogLine("The database runs on port " + r.Port + ".");
+            if (isUpgrade)
+            {
+                SetProgress(95, "Checking your databases");
+                string answer = RunProcessWithTimeout(new ProcessStartInfo(Path.Combine(root, "mysql", "bin", "mariadb-upgrade.exe"), "--no-defaults -h 127.0.0.1 -P " + r.Port + " -u root") { UseShellExecute = false, CreateNoWindow = true }, 1800000, false);
+                LogLine("Database check: " + (answer.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 || answer.StartsWith("Timed out") ? answer : "done"));
+                if (!ZynthDb.Answers(r.Port)) throw new Exception("The database stopped during the check. Launchpad is as it was before the update. Your websites and databases are unchanged.");
+            }
+            ZynthDb.Result s = ZynthDb.Stop(root, 120);
+            if (!s.Ok) throw new Exception(s.Message);
+            ZynthDb.SetWanted(root, true);
+            try { File.Delete(ZynthDb.StatusFile(root)); } catch { }
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
@@ -1056,46 +574,6 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
             catch { }
         }
 
-        private void StopRunningProcessesInDir(string targetDir)
-        {
-            try
-            {
-                string fullDir = Path.GetFullPath(targetDir).TrimEnd('\\').Replace("'", "''");
-                int selfPid = Process.GetCurrentProcess().Id;
-                string ps = "$root = '" + fullDir + "'; " +
-                    "Get-CimInstance Win32_Process | Where-Object { " +
-                    "$_.ProcessId -ne " + selfPid + " -and $_.ExecutablePath -and " +
-                    "$_.ExecutablePath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) " +
-                    "} | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }";
-                string b64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(ps));
-                Process p = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + b64)
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                });
-                if (p != null) p.WaitForExit(8000);
-                System.Threading.Thread.Sleep(1200);
-            }
-            catch { }
-        }
-
-        private bool ShouldPreserveOnUpgrade(string normRelativePath, string destPath)
-        {
-            if (normRelativePath.StartsWith("mysql\\data\\", StringComparison.OrdinalIgnoreCase) && Directory.Exists(Path.GetDirectoryName(destPath)) && File.Exists(destPath))
-                return true;
-
-            if (normRelativePath.Equals("apache\\conf\\extra\\httpd-zynth-vhosts.conf", StringComparison.OrdinalIgnoreCase) && File.Exists(destPath))
-                return true;
-
-            if (normRelativePath.StartsWith("htdocs\\zynth\\", StringComparison.OrdinalIgnoreCase) && File.Exists(destPath))
-            {
-                string fileName = Path.GetFileName(normRelativePath).ToLowerInvariant();
-                if (fileName == "zynth_settings.json" || fileName == "backup_config.json" || fileName == "zynth_ports.json" || fileName == "zynth_daemons.json")
-                    return true;
-            }
-            return false;
-        }
-
         private void ConfigureRuntimeFiles(string targetDir, bool isUpgrade)
         {
             string fwdPath = targetDir.Replace('\\', '/').TrimEnd('/');
@@ -1103,7 +581,7 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
 
             // 1. Apache httpd.conf + extra/*.conf
             Directory.CreateDirectory(Path.Combine(targetDir, "apache", "logs"));
-            Directory.CreateDirectory(Path.Combine(targetDir, "temp"));
+            Directory.CreateDirectory(Path.Combine(targetDir, "temp", "opcache_cache"));   // PHP stops Apache when this one is missing
             Directory.CreateDirectory(Path.Combine(targetDir, "backups"));
 
             string httpdConf = Path.Combine(targetDir, "apache", "conf", "httpd.conf");
@@ -1112,6 +590,7 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
                 string conf = File.ReadAllText(httpdConf, Encoding.UTF8);
                 conf = Regex.Replace(conf, @"C:/Orion_Studio", fwdPath, RegexOptions.IgnoreCase);
                 conf = Regex.Replace(conf, @"C:\\Orion_Studio", bckPath, RegexOptions.IgnoreCase);
+                conf = Regex.Replace(conf, @"(?m)^Listen\s+(127\.0\.0\.1|\[::1\]):\d+", "Listen $1:" + allocatedHttpPort);
                 conf = Regex.Replace(conf, @"(?m)^Listen\s+0\.0\.0\.0:\d+", "Listen 0.0.0.0:" + allocatedHttpPort);
                 conf = Regex.Replace(conf, @"(?m)^Listen\s+\[::\]:\d+", "Listen [::]:" + allocatedHttpPort);
                 conf = Regex.Replace(conf, @"(?m)^Listen\s+\d+\s*$", "Listen " + allocatedHttpPort);
@@ -1141,6 +620,14 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
             // 2. PHP php.ini
             RewritePathsInFile(Path.Combine(targetDir, "php", "php.ini"), fwdPath, bckPath);
             TuneOpcacheForRam(Path.Combine(targetDir, "php", "php.ini"));
+            string phpIni = Path.Combine(targetDir, "php", "php.ini");
+            if (File.Exists(phpIni))
+            {
+                // its own cache name, so that two programs with the same PHP do not share one
+                string id; using (MD5 md5 = MD5.Create()) id = BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(targetDir.ToLowerInvariant()))).Replace("-", "").Substring(0, 12).ToLowerInvariant();
+                string ini = Regex.Replace(File.ReadAllText(phpIni, Encoding.UTF8), @"(?m)^opcache\.cache_id.*\r?\n?", "");
+                File.WriteAllText(phpIni, Regex.Replace(ini, @"(?m)^opcache\.enable\s*=", "opcache.cache_id = \"launchpad-" + id + "\"\r\nopcache.enable ="), new UTF8Encoding(false));
+            }
 
             // 3. MariaDB my.ini (both root and bin locations)
             foreach (string myIni in new[] { Path.Combine(targetDir, "mysql", "my.ini"), Path.Combine(targetDir, "mysql", "bin", "my.ini") })
@@ -1155,6 +642,11 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
                     ini = Regex.Replace(ini, @"(?m)^port\s*=\s*\d+", "port=" + allocatedMysqlPort);
                 File.WriteAllText(myIni, ini, new UTF8Encoding(false));
             }
+
+            // phpMyAdmin must open our database, not the one of another program
+            string pmaCfg = Path.Combine(targetDir, "htdocs", "phpmyadmin", "config.inc.php");
+            if (File.Exists(pmaCfg))
+                File.WriteAllText(pmaCfg, Regex.Replace(File.ReadAllText(pmaCfg, Encoding.UTF8), @"(\['port'\]\s*=\s*')\d*'", "${1}" + allocatedMysqlPort + "'"), new UTF8Encoding(false));
 
             // 4. Studio PHP & Scripts
             RewritePathsInFile(Path.Combine(targetDir, "htdocs", "zynth", "index.php"), fwdPath, bckPath);
@@ -1174,73 +666,17 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
             string hubUrl = allocatedHttpPort == 80
                 ? "http://localhost/zynth/"
                 : string.Format("http://localhost:{0}/zynth/", allocatedHttpPort);
+            string cfgFile = Path.Combine(targetDir, "config.json"), had = isUpgrade && File.Exists(cfgFile) ? File.ReadAllText(cfgFile, Encoding.UTF8) : "";
+            if (had.Contains("\"HubUrl\"") && had.Contains("\"HttpPort\"") && had.Contains("\"MysqlPort\"")) return;   // same ports, and other settings in it stay
             string cfgJson = string.Format("{{\r\n  \"HubUrl\": \"{0}\",\r\n  \"HttpPort\": {1},\r\n  \"MysqlPort\": {2}\r\n}}", hubUrl, allocatedHttpPort, allocatedMysqlPort);
             File.WriteAllText(Path.Combine(targetDir, "config.json"), cfgJson, new UTF8Encoding(false));
         }
 
-        private void RunMariaDbUpgradeIfNeeded(string targetDir)
-        {
-            try
-            {
-                string mysqld = Path.Combine(targetDir, "mysql", "bin", "mysqld.exe");
-                string mdbUpgrade = Path.Combine(targetDir, "mysql", "bin", "mariadb-upgrade.exe");
-                string mdbAdmin = Path.Combine(targetDir, "mysql", "bin", "mariadb-admin.exe");
-                string ariaChk = Path.Combine(targetDir, "mysql", "bin", "aria_chk.exe");
-                string myIni = Path.Combine(targetDir, "mysql", "my.ini");
-                string dataDir = Path.Combine(targetDir, "mysql", "data");
-                if (!File.Exists(mysqld) || !File.Exists(mdbUpgrade) || !File.Exists(myIni)) return;
-
-                try
-                {
-                    if (File.Exists(ariaChk) && Directory.Exists(Path.Combine(dataDir, "mysql")))
-                    {
-                        RunProcessWithTimeout(new ProcessStartInfo
-                        {
-                            FileName = ariaChk,
-                            Arguments = "-r \"" + Path.Combine(dataDir, "mysql", "*.MAI") + "\"",
-                            UseShellExecute = false,
-                            CreateNoWindow = true
-                        }, 15000, false);
-                    }
-                }
-                catch { }
-
-                Process srv = Process.Start(new ProcessStartInfo
-                {
-                    FileName = mysqld,
-                    Arguments = "--defaults-file=\"" + myIni + "\" --port=3399",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-                if (srv == null) return;
-                System.Threading.Thread.Sleep(3000);
-                if (!srv.HasExited)
-                {
-                    RunProcessWithTimeout(new ProcessStartInfo
-                    {
-                        FileName = mdbUpgrade,
-                        Arguments = "-h 127.0.0.1 -P 3399 -u root --force",
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }, 30000, false);
-                    if (File.Exists(mdbAdmin))
-                    {
-                        RunProcessWithTimeout(new ProcessStartInfo
-                        {
-                            FileName = mdbAdmin,
-                            Arguments = "-h 127.0.0.1 -P 3399 -u root shutdown",
-                            UseShellExecute = false,
-                            CreateNoWindow = true
-                        }, 10000, false);
-                    }
-                    srv.WaitForExit(10000);
-                }
-            }
-            catch { }
-        }
-
         private string RunProcessWithTimeout(ProcessStartInfo psi, int timeoutMs, bool readStderr)
         {
+            // without these two, reading the output below throws and leaves the helper database running
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
             using (Process p = Process.Start(psi))
             {
                 if (p == null) return "";
@@ -1250,8 +686,8 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
                 else
                     p.OutputDataReceived += (s, e) => { if (e.Data != null && sb.Length < 1024) sb.AppendLine(e.Data); };
 
-                if (readStderr) p.BeginErrorReadLine();
-                else p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.BeginOutputReadLine();
 
                 if (!p.WaitForExit(timeoutMs))
                 {
@@ -1381,6 +817,312 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMA
                 File.WriteAllText(Path.Combine(targetDir, "integrity_manifest.json"), json.ToString(), new UTF8Encoding(false));
             }
             catch { }
+        }
+    }
+
+    // The window. Colours, shapes and words follow zynthstack.com.
+    public class SetupWindow
+    {
+        public readonly Window Window;
+        public readonly Engine Engine = new Engine();
+        private readonly bool update;
+        private bool working;
+        private int step;
+        private const string TERMS = "You may install Launchpad on your Windows computers and use it for free to build, test and manage websites. The websites, databases, themes, plugins and backups you make belong to you.\n\n" +
+            "#Please do not\nGive changed copies of Launchpad to other people. Remove its licence or safety checks. Open it to the internet: it is made for your own computer, and its standard logins are not safe for a public website.\n\n" +
+            "#The safety check\nLaunchpad checks whether its own files were changed or damaged. If they were, it may refuse to start. Install it again to repair it.\n\n" +
+            "#Programs from others\nThe installer brings Apache, PHP, MariaDB, phpMyAdmin, WP-CLI and WordPress. Each of them has its own licence.\n\n" +
+            "#No guarantee\nLaunchpad is free and comes as it is, without any guarantee. As far as the law allows, ZynthStack is not liable for damage from using it. Make a backup of your projects before you update or try something big.\n\n" +
+            "#Privacy\nYour websites, databases, files and passwords stay on your computer.\n\nQuestions? support@zynthstack.com";
+
+        private const string XAML = @"
+<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
+  Title='ZynthStack Launchpad Setup' Width='900' Height='640' WindowStyle='None' AllowsTransparency='True' Background='Transparent' ResizeMode='CanMinimize'
+  WindowStartupLocation='CenterScreen' FontFamily='Segoe UI Variable Display, Segoe UI' FontSize='15' Foreground='#161233' TextOptions.TextFormattingMode='Ideal' UseLayoutRounding='True'>
+ <Window.Resources>
+  <Style x:Key='Ring'><Setter Property='Control.Template'><Setter.Value><ControlTemplate><Border CornerRadius='26' BorderBrush='#6C4BFF' BorderThickness='2.5' Margin='-4'/></ControlTemplate></Setter.Value></Setter></Style>
+  <Style x:Key='Main' TargetType='Button'>
+   <Setter Property='Foreground' Value='White'/><Setter Property='FontWeight' Value='SemiBold'/><Setter Property='Cursor' Value='Hand'/><Setter Property='FocusVisualStyle' Value='{StaticResource Ring}'/>
+   <Setter Property='Background'><Setter.Value><LinearGradientBrush StartPoint='0,0' EndPoint='1,1'><GradientStop Color='#6C4BFF'/><GradientStop Color='#7D5CFF' Offset='1'/></LinearGradientBrush></Setter.Value></Setter>
+   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='Button'>
+     <Border x:Name='b' CornerRadius='23' Background='{TemplateBinding Background}' Padding='28,11,28,13' RenderTransformOrigin='.5,.5'>
+      <Border.RenderTransform><ScaleTransform x:Name='s'/></Border.RenderTransform>
+      <Border.Effect><DropShadowEffect Color='#6C4BFF' BlurRadius='22' ShadowDepth='8' Direction='270' Opacity='.35'/></Border.Effect>
+      <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='Background' Value='#5A3BF0'/></Trigger>
+      <Trigger Property='IsPressed' Value='True'><Setter TargetName='b' Property='RenderTransform'><Setter.Value><ScaleTransform ScaleX='.97' ScaleY='.97'/></Setter.Value></Setter></Trigger>
+      <Trigger Property='IsEnabled' Value='False'><Setter TargetName='b' Property='Background' Value='#CFC8EE'/><Setter TargetName='b' Property='Effect' Value='{x:Null}'/><Setter Property='Foreground' Value='#5A557A'/></Trigger>
+     </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key='Quiet' TargetType='Button'>
+   <Setter Property='Foreground' Value='#161233'/><Setter Property='FontWeight' Value='SemiBold'/><Setter Property='Cursor' Value='Hand'/><Setter Property='FocusVisualStyle' Value='{StaticResource Ring}'/>
+   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='Button'>
+     <Border x:Name='b' CornerRadius='23' Background='White' BorderBrush='#22161233' BorderThickness='1' Padding='22,10,22,12'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border>
+     <ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='Background' Value='#F1EDFF'/><Setter TargetName='b' Property='BorderBrush' Value='#6C4BFF'/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key='Bar' TargetType='Button'>
+   <Setter Property='Width' Value='40'/><Setter Property='Height' Value='36'/><Setter Property='Foreground' Value='#5A557A'/><Setter Property='FontFamily' Value='Segoe MDL2 Assets'/><Setter Property='FontSize' Value='11'/><Setter Property='FocusVisualStyle' Value='{StaticResource Ring}'/>
+   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='Button'><Border x:Name='b' CornerRadius='12' Background='Transparent'><ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/></Border>
+     <ControlTemplate.Triggers><Trigger Property='IsMouseOver' Value='True'><Setter TargetName='b' Property='Background' Value='#1F6C4BFF'/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType='CheckBox'>
+   <Setter Property='Cursor' Value='Hand'/><Setter Property='Foreground' Value='#161233'/>
+   <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='CheckBox'>
+     <DockPanel Background='Transparent'><Border x:Name='box' DockPanel.Dock='Left' Width='24' Height='24' CornerRadius='8' Background='White' BorderBrush='#8B84B0' BorderThickness='1.5' VerticalAlignment='Top' Margin='0,0,12,0'>
+       <Path x:Name='tick' Data='M5,11 L9.5,15 L16,6.5' Stroke='White' StrokeThickness='2.6' StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round' Visibility='Hidden'/></Border>
+       <ContentPresenter VerticalAlignment='Center'/></DockPanel>
+     <ControlTemplate.Triggers><Trigger Property='IsChecked' Value='True'><Setter TargetName='box' Property='Background' Value='#6C4BFF'/><Setter TargetName='box' Property='BorderBrush' Value='#6C4BFF'/><Setter TargetName='tick' Property='Visibility' Value='Visible'/></Trigger>
+       <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='box' Property='BorderBrush' Value='#161233'/><Setter TargetName='box' Property='BorderThickness' Value='2.5'/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType='ScrollBar'><Setter Property='Width' Value='8'/><Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ScrollBar'><Border CornerRadius='4' Background='#146C4BFF'><Track x:Name='PART_Track' IsDirectionReversed='True'><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType='Thumb'><Border CornerRadius='4' Background='#9A86F5'/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track></Border></ControlTemplate></Setter.Value></Setter></Style>
+  <Style x:Key='H' TargetType='TextBlock'><Setter Property='FontSize' Value='34'/><Setter Property='FontWeight' Value='Bold'/><Setter Property='TextWrapping' Value='Wrap'/></Style>
+  <Style x:Key='P' TargetType='TextBlock'><Setter Property='Foreground' Value='#5A557A'/><Setter Property='FontSize' Value='16'/><Setter Property='TextWrapping' Value='Wrap'/><Setter Property='LineHeight' Value='24'/><Setter Property='Margin' Value='0,8,0,0'/></Style>
+  <Style x:Key='Card' TargetType='Border'><Setter Property='Background' Value='White'/><Setter Property='CornerRadius' Value='24'/><Setter Property='Padding' Value='26,22'/>
+   <Setter Property='Effect'><Setter.Value><DropShadowEffect Color='#161233' BlurRadius='36' ShadowDepth='12' Direction='270' Opacity='.1'/></Setter.Value></Setter></Style>
+ </Window.Resources>
+ <Border Margin='22' CornerRadius='30' Background='#F7F5FF'>
+  <Border.Effect><DropShadowEffect Color='#161233' BlurRadius='22' ShadowDepth='5' Direction='270' Opacity='.3'/></Border.Effect>
+  <Grid>
+   <Border CornerRadius='30'><Border.Background><RadialGradientBrush Center='.16,.12' GradientOrigin='.16,.12' RadiusX='.55' RadiusY='.6'><GradientStop Color='#3A6C4BFF'/><GradientStop Color='#006C4BFF' Offset='1'/></RadialGradientBrush></Border.Background></Border>
+   <Border CornerRadius='30'><Border.Background><RadialGradientBrush Center='.92,.2' GradientOrigin='.92,.2' RadiusX='.5' RadiusY='.6'><GradientStop Color='#33FF5C7A'/><GradientStop Color='#00FF5C7A' Offset='1'/></RadialGradientBrush></Border.Background></Border>
+   <Border CornerRadius='30'><Border.Background><RadialGradientBrush Center='.6,1' GradientOrigin='.6,1' RadiusX='.6' RadiusY='.5'><GradientStop Color='#3819D3A2'/><GradientStop Color='#0019D3A2' Offset='1'/></RadialGradientBrush></Border.Background></Border>
+   <Grid Margin='34,20,34,28'>
+    <Grid.RowDefinitions><RowDefinition Height='44'/><RowDefinition/><RowDefinition Height='Auto'/></Grid.RowDefinitions>
+    <Grid x:Name='drag' Background='#01FFFFFF'>
+     <StackPanel Orientation='Horizontal' VerticalAlignment='Center'><Viewbox Width='34' Height='34'><Grid Width='64' Height='64'><Ellipse><Ellipse.Fill><LinearGradientBrush StartPoint='0,0' EndPoint='1,1'><GradientStop Color='#6C4BFF'/><GradientStop Color='#FF5C7A' Offset='.55'/><GradientStop Color='#FFC933' Offset='1'/></LinearGradientBrush></Ellipse.Fill></Ellipse><Path Fill='White' Data='M18 19h28v7L28 39h18v6H18v-7l18-13H18z'/></Grid></Viewbox>
+      <TextBlock Text='ZynthStack Launchpad' FontWeight='Bold' FontSize='16' Margin='12,0,0,2' VerticalAlignment='Center'/></StackPanel>
+     <StackPanel x:Name='dots' Orientation='Horizontal' HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,104,0'/>
+     <StackPanel Orientation='Horizontal' HorizontalAlignment='Right' VerticalAlignment='Center'><Button x:Name='min' Style='{StaticResource Bar}' Content='&#xE921;' AutomationProperties.Name='Minimise' IsTabStop='False'/><Button x:Name='close' Style='{StaticResource Bar}' Content='&#xE8BB;' AutomationProperties.Name='Close' IsTabStop='False'/></StackPanel>
+    </Grid>
+    <Grid Grid.Row='1' Margin='0,18,0,18'>
+     <Grid x:Name='p0'><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width='300'/></Grid.ColumnDefinitions>
+      <StackPanel VerticalAlignment='Center' Margin='0,0,34,0'>
+       <TextBlock Style='{StaticResource H}' FontSize='42' LineHeight='46' LineStackingStrategy='BlockLineHeight' Text='Your own website studio.'/>
+       <TextBlock Style='{StaticResource P}' FontSize='17' LineHeight='26' Margin='0,16,0,0' Text='Launchpad builds and runs WordPress websites on this PC. Everything it needs is inside. It is free, and you need no account.'/></StackPanel>
+      <Border Grid.Column='1' Style='{StaticResource Card}' VerticalAlignment='Center'><StackPanel><TextBlock Text='Your PC' FontWeight='Bold' FontSize='18' Margin='0,0,0,6'/><StackPanel x:Name='checks'/></StackPanel></Border>
+     </Grid>
+     <DockPanel x:Name='p1' Visibility='Collapsed'>
+      <TextBlock DockPanel.Dock='Top' Style='{StaticResource H}' Text='The rules, in plain words.'/>
+      <CheckBox x:Name='accept' DockPanel.Dock='Bottom' Margin='4,16,0,0' HorizontalAlignment='Left'><TextBlock Text='I have read this and I agree.' FontWeight='SemiBold' FontSize='16'/></CheckBox>
+      <Border Style='{StaticResource Card}' Margin='0,16,0,0' Padding='26,18,10,18'><ScrollViewer VerticalScrollBarVisibility='Auto'><TextBlock x:Name='terms' TextWrapping='Wrap' LineHeight='23' Foreground='#5A557A' Margin='0,0,18,0'/></ScrollViewer></Border>
+     </DockPanel>
+     <StackPanel x:Name='p2' Visibility='Collapsed' VerticalAlignment='Center'>
+      <TextBlock x:Name='whereTitle' Style='{StaticResource H}' Text='Where should it live?'/>
+      <TextBlock x:Name='whereText' Style='{StaticResource P}' Text='This folder is a good choice. Your websites are saved in it too.'/>
+      <Border Style='{StaticResource Card}' Margin='0,20,0,0'><StackPanel>
+       <Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width='Auto'/></Grid.ColumnDefinitions>
+        <Border x:Name='dirBox' CornerRadius='16' Background='#F7F5FF' BorderBrush='#8B84B0' BorderThickness='1'><TextBox x:Name='dir' AutomationProperties.Name='Folder' Text='C:\ZynthStack' FontSize='17' Background='Transparent' BorderThickness='0' Padding='14,11' VerticalContentAlignment='Center'/></Border>
+        <Button x:Name='browse' Grid.Column='1' Style='{StaticResource Quiet}' Content='Choose…' Margin='12,0,0,0'/></Grid>
+       <TextBlock x:Name='dirMsg' TextWrapping='Wrap' Margin='4,10,0,0' Foreground='#B3203F' FontWeight='SemiBold' Visibility='Collapsed'/>
+       <CheckBox x:Name='links' Margin='4,20,0,0' IsChecked='True'><TextBlock Text='Put Launchpad on the desktop and in the Start menu'/></CheckBox>
+       <CheckBox x:Name='def' Margin='4,14,0,0'><StackPanel><TextBlock Text='Faster websites: Windows Defender skips this folder'/><TextBlock Text='Optional. Windows asks for permission, and viruses in this folder are then not found.' Foreground='#5A557A' FontSize='13.5' TextWrapping='Wrap' Margin='0,2,0,0'/></StackPanel></CheckBox>
+      </StackPanel></Border>
+     </StackPanel>
+     <StackPanel x:Name='p3' Visibility='Collapsed' VerticalAlignment='Center' HorizontalAlignment='Center' Width='640'>
+      <Viewbox x:Name='bigZ' Width='150' Height='150'><Canvas Width='120' Height='120'>
+       <Path Data='M28,30 H92' Stroke='#226C4BFF' StrokeThickness='20' StrokeStartLineCap='Round' StrokeEndLineCap='Round'/><Path Data='M88,42 L32,80' Stroke='#22FF5C7A' StrokeThickness='20' StrokeStartLineCap='Round' StrokeEndLineCap='Round'/><Path Data='M28,92 H92' Stroke='#2219D3A2' StrokeThickness='20' StrokeStartLineCap='Round' StrokeEndLineCap='Round'/>
+       <Line x:Name='z0' X1='28' Y1='30' X2='28' Y2='30' Stroke='#6C4BFF' StrokeThickness='20' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Visibility='Hidden'/><Line x:Name='z1' X1='88' Y1='42' X2='88' Y2='42' Stroke='#FF5C7A' StrokeThickness='20' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Visibility='Hidden'/><Line x:Name='z2' X1='28' Y1='92' X2='28' Y2='92' Stroke='#19D3A2' StrokeThickness='20' StrokeStartLineCap='Round' StrokeEndLineCap='Round' Visibility='Hidden'/></Canvas></Viewbox>
+      <TextBlock x:Name='doing' Style='{StaticResource H}' TextAlignment='Center' Margin='0,18,0,0' Text='Installing'/>
+      <TextBlock x:Name='doingText' Style='{StaticResource P}' TextAlignment='Center' Text='Starting' AutomationProperties.LiveSetting='Polite'/>
+      <Border x:Name='logCard' Style='{StaticResource Card}' Padding='18,12' Margin='0,16,0,0' Height='120' Visibility='Collapsed'><TextBox x:Name='log' AutomationProperties.Name='Details' IsReadOnly='True' TextWrapping='Wrap' BorderThickness='0' Background='Transparent' Foreground='#5A557A' FontSize='13' VerticalScrollBarVisibility='Auto'/></Border>
+     </StackPanel>
+    </Grid>
+    <DockPanel Grid.Row='2' LastChildFill='False'><Button x:Name='back' Style='{StaticResource Quiet}' Content='Back' Visibility='Hidden'/><Button x:Name='details' Style='{StaticResource Quiet}' Content='Details' Visibility='Collapsed'/><Button x:Name='next' DockPanel.Dock='Right' Style='{StaticResource Main}' Content='Next' IsDefault='True'/></DockPanel>
+   </Grid></Grid></Border>
+</Window>";
+
+        private T Get<T>(string n) where T : class { return (T)Window.FindName(n); }
+        private Button Next { get { return Get<Button>("next"); } }
+
+        public SetupWindow(string upgradePath)
+        {
+            Window = (Window)XamlReader.Parse(XAML);
+            update = !string.IsNullOrWhiteSpace(upgradePath) && Engine.IsLaunchpad(upgradePath);
+            try { Window.Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetExecutingAssembly().Location).Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions()); } catch { }
+            // small or strongly enlarged screens
+            Rect area = SystemParameters.WorkArea;
+            double fit = Math.Min(1, Math.Min(area.Width / Window.Width, area.Height / Window.Height));
+            if (fit < 1) { ((FrameworkElement)Window.Content).LayoutTransform = new ScaleTransform(fit, fit); Window.Width *= fit; Window.Height *= fit; }
+
+            Get<Grid>("drag").MouseLeftButtonDown += (s, e) => { try { Window.DragMove(); } catch { } };
+            Get<Button>("min").Click += (s, e) => Window.WindowState = WindowState.Minimized;
+            Get<Button>("close").Click += (s, e) => Window.Close();
+            Window.Closing += (s, e) => { if (working) e.Cancel = true; };
+            Get<Button>("back").Click += (s, e) => Show(step - 1);
+            Next.Click += (s, e) => Forward();
+            Get<CheckBox>("accept").Click += (s, e) => Next.IsEnabled = Get<CheckBox>("accept").IsChecked == true;
+            TextBox dir = Get<TextBox>("dir");
+            dir.TextChanged += (s, e) => { Message(null); NameButton(); };
+            Get<Button>("browse").Click += (s, e) => Browse(dir);
+            Get<Button>("details").Click += (s, e) => { Border c = Get<Border>("logCard"); bool open = c.Visibility != Visibility.Visible; c.Visibility = open ? Visibility.Visible : Visibility.Collapsed; Get<Viewbox>("bigZ").Height = open ? 90 : 150; };
+
+            foreach (string part in TERMS.Split('\n'))
+            {
+                TextBlock t = Get<TextBlock>("terms");
+                if (part.StartsWith("#")) t.Inlines.Add(new Run(part.Substring(1)) { FontWeight = FontWeights.Bold, Foreground = Ink });
+                else t.Inlines.Add(new Run(part));
+                t.Inlines.Add(new LineBreak());
+            }
+            if (update)
+            {
+                dir.Text = upgradePath.TrimEnd('\\');
+                dir.IsReadOnly = true;
+                Get<Button>("browse").Visibility = Visibility.Collapsed;
+                Get<TextBlock>("whereTitle").Text = "Launchpad " + Engine.InstallerVersion + " is ready.";
+                Get<TextBlock>("whereText").Text = "The old program files are removed and fresh ones go in. Your websites, databases, backups and settings stay. A safety copy of your databases is made first.";
+            }
+            string found = update ? null : Engine.FindLaunchpad();
+            if (found != null)
+            {
+                dir.Text = found;
+                Get<TextBlock>("whereTitle").Text = "You already have Launchpad.";
+                Get<TextBlock>("whereText").Text = "The old program files are removed and fresh ones go in. Your websites, databases, backups and settings stay. A safety copy of your databases is made first.";
+            }
+            CheckPc();
+            Show(update ? 2 : 0);
+        }
+
+        private static readonly Brush Ink = new SolidColorBrush(Color.FromRgb(22, 18, 51));
+
+        private void CheckPc()
+        {
+            Engine.ChoosePorts();
+            bool x64 = Environment.Is64BitOperatingSystem;
+            Row(x64, x64 ? "64-bit Windows" : "Launchpad needs 64-bit Windows");
+            double gb = 0;
+            try { gb = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)).AvailableFreeSpace / 1073741824.0; } catch { }
+            Row(gb > 1.5, gb > 1.5 ? string.Format("{0:N0} GB free space", Math.Floor(gb)) : "Only a little free space");
+            Row(true, Engine.allocatedHttpPort == 80 && Engine.allocatedMysqlPort == 3306 ? "Ports are free" : "Another server runs. Launchpad uses its own ports.");
+            Row(true, "Web server, PHP and database are included");
+        }
+
+        private void Row(bool ok, string text)
+        {
+            Grid g = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition());
+            Border dot = new Border { Width = 24, Height = 24, CornerRadius = new CornerRadius(12), VerticalAlignment = VerticalAlignment.Top, Background = new SolidColorBrush(ok ? Color.FromRgb(11, 143, 107) : Color.FromRgb(217, 47, 85)) };
+            dot.Child = new System.Windows.Shapes.Path { Data = Geometry.Parse(ok ? "M7,12.5 L10.7,16 L17,8.5" : "M12,6.5 V13 M12,17 V17.2"), Stroke = Brushes.White, StrokeThickness = 2.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            TextBlock t = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 1, 0, 0) };
+            Grid.SetColumn(t, 1);
+            g.Children.Add(dot);
+            g.Children.Add(t);
+            Get<StackPanel>("checks").Children.Add(g);
+        }
+
+        private void Browse(TextBox dir)
+        {
+            using (System.Windows.Forms.FolderBrowserDialog d = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                d.Description = "Choose the folder for Launchpad";
+                if (d.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+                string sel = d.SelectedPath.TrimEnd('\\');
+                dir.Text = Engine.IsLaunchpad(sel) || sel.EndsWith("ZynthStack", StringComparison.OrdinalIgnoreCase) ? sel : sel + "\\ZynthStack";
+            }
+        }
+
+        private void Message(string m)
+        {
+            TextBlock t = Get<TextBlock>("dirMsg");
+            t.Text = m ?? "";
+            t.Visibility = m == null ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private void NameButton() { if (step == 2) Next.Content = Engine.IsLaunchpad(Get<TextBox>("dir").Text.Trim()) ? "Update now" : "Install now"; }
+
+        public void Show(int n)
+        {
+            step = n;
+            for (int i = 0; i < 4; i++) Get<FrameworkElement>("p" + i).Visibility = i == n ? Visibility.Visible : Visibility.Collapsed;
+            StackPanel dots = Get<StackPanel>("dots");
+            dots.Children.Clear();
+            string[] names = { "Welcome", "Rules", "Folder", update ? "Update" : "Install" };
+            for (int i = 0; i < 4; i++)
+            {
+                bool now = i == n;
+                Border b = new Border { CornerRadius = new CornerRadius(13), Height = 26, MinWidth = 26, Margin = new Thickness(6, 0, 0, 0), Background = new SolidColorBrush(now ? Color.FromRgb(108, 75, 255) : i < n ? Color.FromRgb(214, 205, 255) : Color.FromArgb(170, 255, 255, 255)) };
+                b.Child = new TextBlock { Text = now ? (i + 1) + "  " + names[i] : (i + 1).ToString(), FontSize = 13, FontWeight = FontWeights.SemiBold, Margin = new Thickness(now ? 12 : 0, 0, now ? 12 : 0, 1), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Foreground = now ? Brushes.White : Ink };
+                dots.Children.Add(b);
+            }
+            Get<Button>("back").Visibility = n == 1 || (n == 2 && !update) ? Visibility.Visible : Visibility.Hidden;
+            Next.IsEnabled = n == 0 ? Environment.Is64BitOperatingSystem : n != 1 || Get<CheckBox>("accept").IsChecked == true;
+            Next.Content = "Next";
+            NameButton();
+            FrameworkElement page = Get<FrameworkElement>("p" + n);
+            if (SystemParameters.ClientAreaAnimation)
+            {
+                TranslateTransform move = new TranslateTransform();
+                page.RenderTransform = move;
+                IEasingFunction ease = new QuinticEase { EasingMode = EasingMode.EaseOut };
+                move.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(46, 0, TimeSpan.FromMilliseconds(520)) { EasingFunction = ease });
+                page.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(260)));
+            }
+        }
+
+        private async void Forward()
+        {
+            if (step < 2) { Show(step + 1); return; }
+            if (step == 3)
+            {
+                string exe = Path.Combine(Get<TextBox>("dir").Text.Trim(), "ZynthStack.exe");
+                if ((string)Next.Content == "Open Launchpad") { try { Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe), UseShellExecute = true }); } catch { } Window.Close(); }
+                else Show(2);
+                return;
+            }
+            string target = Get<TextBox>("dir").Text.Trim().TrimEnd('\\'), problem = Engine.CheckFolder(target);
+            if (problem != null) { Message(problem); return; }
+            await Work(target);
+        }
+
+        public async Task Work(string target)
+        {
+            bool old = Engine.IsLaunchpad(target);
+            Engine.Shortcuts = Get<CheckBox>("links").IsChecked == true;
+            Engine.Defender = Get<CheckBox>("def").IsChecked == true;
+            Engine.OnProgress = (p, t) => Window.Dispatcher.BeginInvoke((Action)(() => Progress(p, t)));
+            Engine.OnLog = m => Window.Dispatcher.BeginInvoke((Action)(() => Get<TextBox>("log").AppendText(m + "\r\n")));
+            Show(3);
+            Get<TextBlock>("doing").Text = old ? "Updating" : "Installing";
+            Next.Visibility = Visibility.Hidden;
+            Get<Button>("back").Visibility = Visibility.Collapsed;
+            Get<Button>("details").Visibility = Visibility.Visible;
+            Progress(0, "Starting");
+            working = true;
+            string error = null;
+            try { await Task.Run(() => Engine.Install(target)); }
+            catch (Exception ex) { error = ex.Message; }
+            working = false;
+            Next.Visibility = Visibility.Visible;
+            if (error == null)
+            {
+                Get<TextBlock>("doing").Text = old ? "Updated." : "Ready.";
+                Get<TextBlock>("doingText").Text = old ? "Everything you made is still there. You can open Launchpad now." : "Open Launchpad and make your first website.";
+                Next.Content = "Open Launchpad";
+            }
+            else
+            {
+                Get<TextBlock>("doing").Text = "That did not work.";
+                Get<TextBlock>("doingText").Text = error;
+                Get<TextBox>("log").AppendText(error + "\r\n");
+                Next.Content = "Try again";
+            }
+            Next.Focus();
+        }
+
+        public void Progress(int pct, string text)
+        {
+            Get<TextBlock>("doingText").Text = pct >= 100 ? text : text + "  ·  " + pct + "%";
+            double[,] ends = { { 28, 30, 92, 30 }, { 88, 42, 32, 80 }, { 28, 92, 92, 92 } };
+            for (int i = 0; i < 3; i++)
+            {
+                double part = Math.Max(0, Math.Min(1, pct / 100.0 * 3 - i));
+                Line z = Get<Line>("z" + i);
+                z.Visibility = part > 0 ? Visibility.Visible : Visibility.Hidden;
+                TimeSpan d = TimeSpan.FromMilliseconds(SystemParameters.ClientAreaAnimation ? 400 : 0);
+                z.BeginAnimation(Line.X2Property, new DoubleAnimation(ends[i, 0] + (ends[i, 2] - ends[i, 0]) * part, d));
+                z.BeginAnimation(Line.Y2Property, new DoubleAnimation(ends[i, 1] + (ends[i, 3] - ends[i, 1]) * part, d));
+            }
         }
     }
 }
