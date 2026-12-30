@@ -82,6 +82,20 @@ function zynth_root_dir(): string {
     return str_replace('\\', '/', dirname(__DIR__, 2));
 }
 
+// Ports chosen by the installer (config.json). They differ from 80 and 3306 when another program,
+// for example XAMPP, already uses those. Never talk to a fixed port: it may be another program's database.
+function zynth_config_port(string $key, int $default): int {
+    static $cfg = null;
+    if ($cfg === null) $cfg = json_decode((string)@file_get_contents(zynth_root_dir() . '/config.json'), true) ?: [];
+    $port = (int)($cfg[$key] ?? 0);
+    return ($port > 0 && $port <= 65535) ? $port : $default;
+}
+function zynth_db_port(): int { return $GLOBALS['zynthDbPort'] ?? zynth_config_port('MysqlPort', 3306); }
+function zynth_db_host(): string { return '127.0.0.1' . (zynth_db_port() === 3306 ? '' : ':' . zynth_db_port()); }
+function zynth_web_port(): int { return zynth_config_port('HttpPort', 80); }
+function zynth_web_host(): string { return 'localhost' . (zynth_web_port() === 80 ? '' : ':' . zynth_web_port()); }
+function zynth_web_base(): string { return 'http://' . zynth_web_host(); }
+
 // Start scripts/zynth_warmup.php hidden in the background (returns immediately).
 // It requests each site once so the user's first click doesn't pay the 20-70s compile cost.
 function zynth_launch_warmup(): void {
@@ -195,7 +209,7 @@ function zynth_save_ports(array $ports): void {
 }
 
 function zynth_is_port_reserved(int $port, array $assignedPorts): bool {
-    $reserved = [80, 443, 3306, 21, 22, 25, 8080];
+    $reserved = [80, 443, 3306, 21, 22, 25, 8080, zynth_web_port(), zynth_db_port()];
     if (in_array($port, $reserved, true)) {
         return true;
     }
@@ -323,12 +337,15 @@ function zynth_repair_wp_salts(string $siteDir): bool {
     return @file_put_contents($wpConfig, $fixed, LOCK_EX) !== false;
 }
 
-function zynth_sync_wp_port_config(string $siteDir, string $siteName, int $port): void {
+function zynth_sync_wp_port_config(string $siteDir, string $siteName, int $port, bool $renew = false): void {
     $wpConfig = rtrim($siteDir, '/\\') . '/wp-config.php';
     if (!file_exists($wpConfig)) {
         return;
     }
     $content = @file_get_contents($wpConfig);
+    if ($content !== false && $renew) {   // copied from a project with another name: write the block again
+        $content = preg_replace("~\R?// ZYNTH_DYNAMIC_PORT_URL\R(?:if \(!defined\('WP_HOME'\)\) \{.*?\n\s*\}\R?)?~s", '', $content) ?? $content;
+    }
     if ($content === false || strpos($content, 'ZYNTH_DYNAMIC_PORT_URL') !== false) {
         return;
     }
@@ -337,7 +354,7 @@ function zynth_sync_wp_port_config(string $siteDir, string $siteName, int $port)
         . "if (!defined('WP_HOME')) {\n"
         . "    \$zynthProto = (!empty(\$_SERVER['HTTPS']) && \$_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://';\n"
         . "    \$zynthHost = \$_SERVER['HTTP_HOST'] ?? 'localhost:{$port}';\n"
-        . "    \$zynthBase = (strpos(\$zynthHost, ':') !== false) ? (\$zynthProto . \$zynthHost) : (\$zynthProto . \$zynthHost . '/{$siteName}');\n"
+        . "    \$zynthBase = (strpos(\$zynthHost, ':') !== false && substr(\$zynthHost, -" . strlen(':' . zynth_web_port()) . ") !== ':" . zynth_web_port() . "') ? (\$zynthProto . \$zynthHost) : (\$zynthProto . \$zynthHost . '/{$siteName}');\n"
         . "    define('WP_HOME', \$zynthBase);\n"
         . "    define('WP_SITEURL', \$zynthBase);\n"
         . "}\n";
@@ -352,27 +369,34 @@ function zynth_sync_wp_port_config(string $siteDir, string $siteName, int $port)
 }
 
 function zynth_get_daemon_states(): array {
-    $defaults = [
-        'apache'   => true,
-        'mysql'    => true,
-        'php'      => true,
-        'ssl'      => true,
-        'ftp'      => true,
-        'firewall' => true,
-    ];
-    $file = zynth_daemons_file();
-    if (!file_exists($file)) {
-        return $defaults;
-    }
-    $data = json_decode(@file_get_contents($file), true);
-    if (!is_array($data)) {
-        return $defaults;
-    }
-    return array_merge($defaults, $data);
+    // This page is served by Apache and PHP, so they run. Only the database can be stopped here.
+    $data = json_decode((string)@file_get_contents(zynth_daemons_file()), true);
+    return ['apache' => true, 'mysql' => !is_array($data) || !empty($data['mysql'] ?? true), 'php' => true];
 }
 
 function zynth_save_daemon_states(array $states): void {
     @file_put_contents(zynth_daemons_file(), json_encode($states, JSON_PRETTY_PRINT));
+}
+
+// Start, stop or restart the database. ZynthStack.exe does the work and says what really happened.
+function zynth_db_command(string $do): array {
+    $exe = str_replace('/', '\\', zynth_root_dir() . '/ZynthStack.exe');
+    if (!is_file($exe)) return ['ok' => false, 'message' => 'ZynthStack.exe is missing. Please run the Launchpad installer again. Your websites stay.'];
+    @set_time_limit(240);
+    $proc = @proc_open([$exe, '--db', $do], [0 => ['pipe', 'r'], 1 => ['pipe', 'w']], $pipes, zynth_root_dir());
+    if (!is_resource($proc)) return ['ok' => false, 'message' => 'Windows did not start ZynthStack.exe. An antivirus program may block it.'];
+    fclose($pipes[0]);
+    $answer = json_decode((string)stream_get_contents($pipes[1]), true);
+    fclose($pipes[1]);
+    proc_close($proc);
+    if (!empty($answer['port'])) $GLOBALS['zynthDbPort'] = (int)$answer['port'];   // it may have moved just now
+    return is_array($answer) ? $answer : ['ok' => false, 'message' => 'The database program gave no answer. Please close Launchpad and open it again.'];
+}
+
+// Why the database is off, in one sentence. Empty when it runs or was stopped on purpose.
+function zynth_db_problem(): string {
+    $s = json_decode((string)@file_get_contents(zynth_root_dir() . '/temp/db_status.json'), true);
+    return is_array($s) && empty($s['ok']) ? (string)($s['message'] ?? '') : '';
 }
 
 function zynth_ensure_autologin_mu(string $targetDir, string $siteName): void {
@@ -434,13 +458,32 @@ PHP;
     @file_put_contents($muFile, $muCode);
 }
 
+// An open connection when a database really answers on our port, otherwise false. A database sends a
+// greeting by itself. Another program on the port may stay silent, and the page would wait for minutes.
+function zynth_db_probe() {
+    $fp = @fsockopen('127.0.0.1', zynth_db_port(), $no, $str, 0.3);
+    if (!is_resource($fp)) return false;
+    stream_set_timeout($fp, 2);
+    $hello = (string)@fread($fp, 5);
+    if (strlen($hello) === 5 && ($hello[4] === "\x0a" || $hello[4] === "\xff")) return $fp;
+    @fclose($fp);
+    return false;
+}
+
+// Like "new mysqli": without a database it gives an object that holds the error.
+function zynth_mysqli(?string $db = ''): mysqli {
+    $fp = zynth_db_probe();
+    if ($fp) @fclose($fp);
+    return @new mysqli('127.0.0.1', 'root', '', $db, $fp ? zynth_db_port() : 1);   // nothing answers on port 1
+}
+
 // Database connection helper
 function getDbConnection() {
     static $conn = null;
     if ($conn === null) {
         try {
-            $probeDb = @fsockopen('127.0.0.1', 3306, $pe1, $pe2, 0.2); if (is_resource($probeDb)) { @fclose($probeDb); $conn = @new mysqli('127.0.0.1', 'root', '', ''); } else { $conn = false; }
-            if ($conn->connect_error) $conn = false;
+            $probeDb = zynth_db_probe(); if (is_resource($probeDb)) { @fclose($probeDb); $conn = zynth_mysqli(''); } else { $conn = false; }
+            if ($conn && $conn->connect_error) $conn = false;
         } catch (Exception $e) {
             $conn = false;
         }
@@ -495,15 +538,61 @@ function getFolderSizeMb($dir, $mode = 'fresh') {
 }
 
 
-// Automated MySQL Database Dumper (Binary mysqldump with pure PHP fallback)
+// Where backups go when the user has not chosen a folder.
+function zynth_default_backup_dir(): string {
+    foreach (['E:', 'D:'] as $drive) {
+        if (is_dir($drive . '\\')) return $drive . '\\Zynth_Stack_Backups';
+    }
+    return dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'backups';
+}
+
+// 'ok' = saved, 'none' = this project has no database, 'failed' = there may be one and it was NOT saved.
+function zynth_save_site_db(string $dbName, string $filePath): string {
+    $conn = getDbConnection();
+    if (!$conn) return 'failed';
+    $like = addcslashes($conn->real_escape_string($dbName), '%_');
+    $res = @$conn->query("SHOW DATABASES LIKE '{$like}'");
+    if (!$res) return 'failed';
+    if ($res->num_rows === 0) return 'none';
+    return dumpDatabaseToFile($dbName, $filePath) ? 'ok' : 'failed';
+}
+
+// ZIP of a project folder, with its database when there is one. Returns '' or what went wrong.
+// Nothing may be deleted or overwritten unless this returned ''.
+function zynth_zip_project(string $dir, string $zipPath, string $dbName, string $sqlName): string {
+    if (!class_exists('ZipArchive')) return 'ZIP support is not available.';
+    if (!is_dir(dirname($zipPath)) && !@mkdir(dirname($zipPath), 0777, true)) return 'The backup folder cannot be created: ' . dirname($zipPath);
+    $tempSql = tempnam(sys_get_temp_dir(), 'zdb');
+    $dbState = zynth_save_site_db($dbName, $tempSql);
+    if ($dbState === 'failed') { @unlink($tempSql); return 'The database could not be saved. Start the database and try again.'; }
+    $zip = new ZipArchive();
+    if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) { @unlink($tempSql); return 'The backup file cannot be written: ' . $zipPath; }
+    $ok = true;
+    $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
+    foreach ($files as $f) {
+        if ($f->isFile() && !$zip->addFile($f->getPathname(), str_replace('\\', '/', substr($f->getPathname(), strlen($dir) + 1)))) $ok = false;
+    }
+    if ($dbState === 'ok' && !$zip->addFile($tempSql, $sqlName)) $ok = false;
+    if (!@$zip->close()) $ok = false;
+    @unlink($tempSql);
+    if (!$ok || !is_file($zipPath)) { @unlink($zipPath); return 'Some files could not be saved. Check the free space and close programs that use this project.'; }
+    return '';
+}
+
+// Automated MySQL Database Dumper (Binary mysqldump with pure PHP fallback).
+// Writes to a side file first: a failed dump must never replace an older good one.
 function dumpDatabaseToFile($dbName, $filePath) {
     if (empty($dbName)) return false;
+    $part = $filePath . '.part';
+    @unlink($part);
+    if (zynth_dump_database($dbName, $part) && is_file($part) && filesize($part) > 0 && @rename($part, $filePath)) return true;
+    @unlink($part);
+    return false;
+}
+function zynth_dump_database($dbName, $filePath) {
     $mysqldump = dirname(dirname(__DIR__)) . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'mysqldump.exe';
-    if (!file_exists($mysqldump)) {
-        $mysqldump = 'C:\Zynth_Stack\mysql\bin\mysqldump.exe';
-    }
     if (file_exists($mysqldump)) {
-        $cmd = 'cmd.exe /c ""' . $mysqldump . '" -h 127.0.0.1 -u root ' . $dbName . ' > "' . $filePath . '""';
+        $cmd = 'cmd.exe /c ""' . $mysqldump . '" -h 127.0.0.1 -P ' . zynth_db_port() . ' -u root "' . $dbName . '" > "' . $filePath . '""';
         exec($cmd, $out, $ret);
         if ($ret === 0 && file_exists($filePath) && filesize($filePath) > 0) {
             return true;
@@ -520,23 +609,21 @@ function dumpDatabaseToFile($dbName, $filePath) {
     while ($row = $res->fetch_array()) {
         $table = $row[0];
         $cres = $conn->query("SHOW CREATE TABLE `$dbName`.`$table`");
-        if ($crow = $cres->fetch_array()) {
-            fwrite($fp, "DROP TABLE IF EXISTS `$table`;\n" . $crow[1] . ";\n\n");
-            $dres = $conn->query("SELECT * FROM `$dbName`.`$table`");
-            while ($data = $dres->fetch_assoc()) {
-                $cols = array_map(function($c) { return "`$c`"; }, array_keys($data));
-                $vals = array_map(function($v) use ($conn) {
-                    if ($v === null) return "NULL";
-                    return "'" . $conn->real_escape_string($v) . "'";
-                }, array_values($data));
-                fwrite($fp, "INSERT INTO `$table` (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ");\n");
-            }
-            fwrite($fp, "\n");
+        $dres = $conn->query("SELECT * FROM `$dbName`.`$table`");
+        if (!$cres || !$dres || !($crow = $cres->fetch_array())) { fclose($fp); return false; }
+        fwrite($fp, "DROP TABLE IF EXISTS `$table`;\n" . $crow[1] . ";\n\n");
+        while ($data = $dres->fetch_assoc()) {
+            $cols = array_map(function($c) { return "`$c`"; }, array_keys($data));
+            $vals = array_map(function($v) use ($conn) {
+                if ($v === null) return "NULL";
+                return "'" . $conn->real_escape_string($v) . "'";
+            }, array_values($data));
+            fwrite($fp, "INSERT INTO `$table` (" . implode(', ', $cols) . ") VALUES (" . implode(', ', $vals) . ");\n");
         }
+        fwrite($fp, "\n");
     }
-    fwrite($fp, "SET FOREIGN_KEY_CHECKS=1;\n");
-    fclose($fp);
-    return true;
+    $done = fwrite($fp, "SET FOREIGN_KEY_CHECKS=1;\n");
+    return fclose($fp) && $done !== false;
 }
 
 
@@ -554,24 +641,19 @@ function importSqlFileToDatabase($dbName, $filePath) {
     }
     
     $mysql = dirname(dirname(__DIR__)) . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'mysql.exe';
-    if (!file_exists($mysql)) {
-        $mysql = 'C:\Zynth_Stack\mysql\bin\mysql.exe';
-    }
     if (file_exists($mysql)) {
-        $cmd = 'cmd.exe /c ""' . $mysql . '" -h 127.0.0.1 -u root ' . escapeshellarg($cleanDb) . ' < "' . $filePath . '""';
+        $cmd = 'cmd.exe /c ""' . $mysql . '" -h 127.0.0.1 -P ' . zynth_db_port() . ' -u root ' . escapeshellarg($cleanDb) . ' < "' . $filePath . '""';
         exec($cmd, $out, $ret);
-        if ($ret === 0) {
-            return true;
-        }
+        return $ret === 0;   // a damaged file must not be reported as restored
     }
     
-    // Fallback: Pure PHP Multi-Query
+    // Only without mysql.exe: Pure PHP Multi-Query
     if ($conn) {
         @$conn->select_db($cleanDb);
         $sql = file_get_contents($filePath);
         if (!empty($sql)) {
-            @$conn->multi_query($sql);
-            while (@$conn->next_result()) { if (!$conn->more_results()) break; }
+            if (!@$conn->multi_query($sql)) return false;
+            while ($conn->more_results()) { if (!@$conn->next_result()) return false; }
             return true;
         }
     }
@@ -587,8 +669,8 @@ function scanAllAvailableBackups($siteFilter = null) {
     $cfg = file_exists($cfgFile) ? (json_decode(file_get_contents($cfgFile), true) ?: []) : [];
 
     $scanPaths = [];
-    $defDrive = is_dir('E:\\') ? 'E:\Zynth_Stack_Backups' : (is_dir('D:\\') ? 'D:\Zynth_Stack_Backups' : 'C:\Zynth_Stack\backups');
-    $scanPaths[] = $defDrive;
+    $scanPaths[] = zynth_default_backup_dir();
+    $scanPaths[] = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'backups';
     if (!empty($cfg['backup_path'])) $scanPaths[] = $cfg['backup_path'];
     if (!empty($cfg['gdrive_path'])) $scanPaths[] = $cfg['gdrive_path'];
     $scanPaths[] = 'C:\Zynth_Stack\backups';
@@ -678,7 +760,7 @@ function scanAllAvailableBackups($siteFilter = null) {
                 $zipBase = basename($zip);
                 // SafetyBackup_{site}_{ts}.zip
                 $detectedSite = '';
-                if (preg_match('/SafetyBackup_([^_]+)_/i', $zipBase, $m)) {
+                if (preg_match('/SafetyBackup_(.+)_\d{4}-\d{2}-\d{2}_/i', $zipBase, $m)) {
                     $detectedSite = $m[1];
                 } else {
                     $detectedSite = preg_replace('/\\.zip$/i', '', $zipBase);
@@ -759,11 +841,11 @@ $dbStorageDisplay = '0 MB';
 
 $t0 = microtime(true);
 $mysqli = null;
-$probeFp = @fsockopen('127.0.0.1', 3306, $probeErrNo, $probeErrStr, 0.2);
+$probeFp = zynth_db_probe();
 if (is_resource($probeFp)) {
     @fclose($probeFp);
     try {
-        $mysqli = @new mysqli('127.0.0.1', 'root', '', '', 3306);
+        $mysqli = zynth_mysqli('');
     } catch (Throwable $e) {
         $mysqli = null;
     }
@@ -1484,7 +1566,7 @@ if ($action === 'launch_studio_update' && $_SERVER['REQUEST_METHOD'] === 'POST')
     }
 
     if ($action === 'flush_db_cache') {
-        $mysqli = @new mysqli('127.0.0.1', 'root', '', '', 3306);
+        $mysqli = zynth_mysqli('');
         if ($mysqli->connect_errno) {
             echo json_encode(['success' => false, 'error' => 'Database connection failed: ' . $mysqli->connect_error]);
             exit;
@@ -1501,12 +1583,12 @@ if ($action === 'launch_studio_update' && $_SERVER['REQUEST_METHOD'] === 'POST')
         $cfg = file_exists($cfgFile) ? @json_decode(@file_get_contents($cfgFile), true) : [];
         $export = [
             'app' => 'ZynthStack Launchpad Desktop',
-            'version' => '2.5 Enterprise',
+            'version' => '2.7.1',
             'timestamp' => date('c'),
-            'theme' => $cfg['Theme'] ?? 'cyberpunk',
+            'theme' => $cfg['Theme'] ?? 'prism',
             'ports' => [
                 'web' => 80,
-                'database' => 3306
+                'database' => zynth_db_port()
             ],
             'performance' => [
                 'mode' => 'high_gpu_60',
@@ -2205,6 +2287,32 @@ if (isset($action)) {
             return [false, "Could not extract .$ext archive (install WinRAR or 7-Zip if .rar/.7z)."];
         }
 
+        // Removes one unpacked package (temp\ing_<12 hex>), nothing else. Links are removed, never followed.
+        function zynth_smart_drop_stage(string $tempDir, string $stageId): void {
+            $dir = $tempDir . DIRECTORY_SEPARATOR . $stageId;
+            if (!preg_match('/^ing_[a-f0-9]{12}$/', $stageId) || !is_dir($dir)) return;
+            $drop = function (string $d) use (&$drop): void {
+                foreach (@scandir($d) ?: [] as $n) {
+                    if ($n === '.' || $n === '..') continue;
+                    $p = $d . DIRECTORY_SEPARATOR . $n;
+                    // A link (junction) is only unhooked: rmdir never empties a folder, so what it points to stays.
+                    if (is_file($p) ? @unlink($p) : (@rmdir($p) || @unlink($p))) continue;
+                    $own = strcasecmp((string)realpath($p), (string)realpath($d) . DIRECTORY_SEPARATOR . $n) === 0;
+                    if (is_dir($p) && $own) $drop($p);
+                    elseif (is_file($p) && $own) { @chmod($p, 0666); @unlink($p); }
+                }
+                @rmdir($d);
+            };
+            $drop($dir);
+        }
+
+        // Packages that were scanned but never installed: gone after two hours.
+        function zynth_smart_sweep_stages(string $tempDir): void {
+            foreach (@scandir($tempDir) ?: [] as $n) {
+                if (strncmp($n, 'ing_', 4) === 0 && (int)@filemtime($tempDir . DIRECTORY_SEPARATOR . $n) < time() - 7200) zynth_smart_drop_stage($tempDir, $n);
+            }
+        }
+
         function zynth_smart_copy_dir($src, $dst) {
             if (!is_dir($src)) return false;
             @mkdir($dst, 0777, true);
@@ -2389,6 +2497,7 @@ if (isset($action)) {
         }
         $origName = basename($_FILES['package_file']['name']);
         $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+        zynth_smart_sweep_stages(dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'temp');
         $stageId = 'ing_' . bin2hex(random_bytes(6));
         $stageDir = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'temp' . DIRECTORY_SEPARATOR . $stageId;
         @mkdir($stageDir, 0777, true);
@@ -2401,6 +2510,7 @@ if (isset($action)) {
         list($extOk, $extMsg) = zynth_smart_extract_archive($tmpArchive, $extractDir);
         @unlink($tmpArchive);
         if (!$extOk) {
+            zynth_smart_drop_stage(dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'temp', $stageId);
             echo json_encode(['success' => false, 'error' => $extMsg]);
             exit;
         }
@@ -2487,16 +2597,25 @@ if (isset($action)) {
             $wpConfig = $targetDir . DIRECTORY_SEPARATOR . 'wp-config.php';
             if (file_exists($sampleConfig)) {
                 $conf = file_get_contents($sampleConfig);
-                $conf = str_replace(['database_name_here', 'username_here', 'password_here', 'localhost'], [$siteName, 'root', '', '127.0.0.1'], $conf);
+                $conf = str_replace(['database_name_here', 'username_here', 'password_here', 'localhost'], [$siteName, 'root', '', zynth_db_host()], $conf);
+                $conf = zynth_replace_placeholder_salts($conf);
                 $headerDefs = "<?php\nif (!defined('FS_METHOD')) define('FS_METHOD', 'direct');\nif (!defined('DISABLE_WP_CRON')) define('DISABLE_WP_CRON', true);\nif (!defined('WP_MEMORY_LIMIT')) define('WP_MEMORY_LIMIT', '512M');\n";
                 file_put_contents($wpConfig, $headerDefs . substr($conf, 5));
             }
             $cliScript = $targetDir . DIRECTORY_SEPARATOR . '_temp_setup.php';
-            $cliCode = "<?php\ndefine('WP_INSTALLING', true);\ndefine('WP_HTTP_BLOCK_EXTERNAL', true);\n\$_SERVER['HTTP_HOST']='localhost';\n\$_SERVER['REQUEST_URI']='/$siteName/';\nrequire_once __DIR__ . '/wp-load.php';\nrequire_once __DIR__ . '/wp-admin/includes/upgrade.php';\nadd_filter('pre_wp_mail', '__return_true');\nwp_install('" . addslashes($siteName) . "', 'admin', '" . addslashes($siteName) . "@localhost.com', true, '', 'admin');\n";
+            $cliCode = "<?php\ndefine('WP_INSTALLING', true);\ndefine('WP_HTTP_BLOCK_EXTERNAL', true);\n\$_SERVER['HTTP_HOST']='" . zynth_web_host() . "';\n\$_SERVER['REQUEST_URI']='/$siteName/';\nrequire_once __DIR__ . '/wp-load.php';\nrequire_once __DIR__ . '/wp-admin/includes/upgrade.php';\nadd_filter('pre_wp_mail', '__return_true');\nwp_install('" . addslashes($siteName) . "', 'admin', '" . addslashes($siteName) . "@localhost.com', true, '', 'admin');\n";
             file_put_contents($cliScript, $cliCode);
             $phpExe = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'php' . DIRECTORY_SEPARATOR . 'php.exe';
             if (file_exists($phpExe)) @exec(escapeshellarg($phpExe) . ' ' . escapeshellarg($cliScript) . ' 2>&1');
             @unlink($cliScript);
+            // A half-made website is never called a success. The unpacked package stays, so the user can try again.
+            $made = zynth_mysqli($siteName);
+            $hasTables = !$made->connect_error && ($q = @$made->query("SHOW TABLES LIKE '%options'")) && $q->num_rows > 0;
+            if (!$hasTables || !is_file($targetDir . DIRECTORY_SEPARATOR . 'wp-load.php') || !is_file($wpConfig)) {
+                @exec('cmd.exe /c rmdir /s /q ' . escapeshellarg($targetDir));
+                echo json_encode(['success' => false, 'error' => 'WordPress could not be set up, so the unfinished website was removed again. Check the free space on your drive and try once more.']);
+                exit;
+            }
             file_put_contents($targetDir . DIRECTORY_SEPARATOR . '.project_meta.json', json_encode(['name' => $siteName, 'admin_user' => 'admin', 'admin_pass' => 'admin', 'created_at' => date('Y-m-d H:i:s')], JSON_PRETTY_PRINT));
             $ports = zynth_ensure_site_ports([$siteName], $htdocsPath);
             zynth_sync_wp_port_config($targetDir, $siteName, $ports[$siteName] ?? 8081);
@@ -2530,7 +2649,7 @@ if (isset($action)) {
             $pluginRel = $slug . '/' . $mainFile;
             for ($attempt = 1; $attempt <= 3; $attempt++) {
                 $actScript = $targetDir . DIRECTORY_SEPARATOR . '_zynth_act_test.php';
-                $code = "<?php\nerror_reporting(E_ALL);\nini_set('display_errors', 1);\n\$_SERVER['HTTP_HOST']='localhost';\n\$_SERVER['REQUEST_URI']='/$siteName/wp-admin/';\nrequire_once __DIR__ . '/wp-load.php';\nrequire_once __DIR__ . '/wp-admin/includes/plugin.php';\n\$res = activate_plugin('" . addslashes($pluginRel) . "');\nif (is_wp_error(\$res)) { echo 'WP_ERR:' . \$res->get_error_message(); exit(2); }\necho 'ACTIVATED_OK';\n";
+                $code = "<?php\nerror_reporting(E_ALL);\nini_set('display_errors', 1);\n\$_SERVER['HTTP_HOST']='" . zynth_web_host() . "';\n\$_SERVER['REQUEST_URI']='/$siteName/wp-admin/';\nrequire_once __DIR__ . '/wp-load.php';\nrequire_once __DIR__ . '/wp-admin/includes/plugin.php';\n\$res = activate_plugin('" . addslashes($pluginRel) . "');\nif (is_wp_error(\$res)) { echo 'WP_ERR:' . \$res->get_error_message(); exit(2); }\necho 'ACTIVATED_OK';\n";
                 file_put_contents($actScript, $code);
                 $out = [];
                 $ret = 0;
@@ -2613,16 +2732,17 @@ if (isset($action)) {
         }
         if ($autoActivateTheme && $activateSlug) {
             $swScript = $targetDir . DIRECTORY_SEPARATOR . '_zynth_switch_theme.php';
-            file_put_contents($swScript, "<?php\n\$_SERVER['HTTP_HOST']='localhost';\n\$_SERVER['REQUEST_URI']='/$siteName/wp-admin/';\nrequire_once __DIR__ . '/wp-load.php';\nswitch_theme('" . addslashes($activateSlug) . "');\necho 'THEME_OK';\n");
+            file_put_contents($swScript, "<?php\n\$_SERVER['HTTP_HOST']='" . zynth_web_host() . "';\n\$_SERVER['REQUEST_URI']='/$siteName/wp-admin/';\nrequire_once __DIR__ . '/wp-load.php';\nswitch_theme('" . addslashes($activateSlug) . "');\necho 'THEME_OK';\n");
             @exec(escapeshellarg($phpExe) . ' ' . escapeshellarg($swScript) . ' 2>&1');
             @unlink($swScript);
             $repairLog[] = "Activated theme '$activateSlug'.";
         }
+        zynth_smart_drop_stage(dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'temp', $stageId);
 
         echo json_encode([
             'success' => true,
             'site_name' => $siteName,
-            'admin_url' => "http://localhost/zynth/?action=autologin&site=" . rawurlencode($siteName) . "&redirect=" . rawurlencode('themes.php'),
+            'admin_url' => zynth_web_base() . "/zynth/?action=autologin&site=" . rawurlencode($siteName) . "&redirect=" . rawurlencode('themes.php'),
             'repair_log' => $repairLog
         ]);
         exit;
@@ -3143,13 +3263,22 @@ if ($action === 'import_step_copy' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             echo json_encode(['success' => false, 'error' => 'Failed to open the selected .zip archive.']);
             exit;
         }
-        $zip->extractTo($targetDir);
+        $unpacked = $zip->extractTo($targetDir);
         $zip->close();
+        if (!$unpacked) {
+            zynth_import_rrmdir_contents($targetDir);
+            @rmdir($targetDir);
+            echo json_encode(['success' => false, 'error' => 'The .zip archive could not be unpacked completely. Check the free space and try again.']);
+            exit;
+        }
 
         // Unwrap nested single root directory (e.g. backup.zip/mysite/wp-config.php)
         if (!file_exists($targetDir . DIRECTORY_SEPARATOR . 'wp-config.php') && !is_dir($targetDir . DIRECTORY_SEPARATOR . 'wp-content')) {
             $detectedRoot = zynth_import_find_wp_root($targetDir);
             if ($detectedRoot && $detectedRoot !== $targetDir) {
+                foreach (glob($targetDir . DIRECTORY_SEPARATOR . '*.sql') ?: [] as $besideSql) {
+                    @rename($besideSql, $detectedRoot . DIRECTORY_SEPARATOR . basename($besideSql));
+                }
                 $tmpStage = $htdocsPath . DIRECTORY_SEPARATOR . '.zynth_import_stage_' . uniqid();
                 @rename($detectedRoot, $tmpStage);
                 zynth_import_rrmdir_contents($targetDir);
@@ -3338,13 +3467,8 @@ if ($action === 'import_step_database' && $_SERVER['REQUEST_METHOD'] === 'POST')
 
     $db = getDbConnection();
     if (!$db) {
-        $serverDir = dirname($htdocsPath);
-        $vbs = $serverDir . DIRECTORY_SEPARATOR . 'start_silent.vbs';
-        if (file_exists($vbs)) {
-            @exec('wscript.exe ' . escapeshellarg($vbs));
-            usleep(1500000);
-        }
-        $db = @new mysqli('127.0.0.1', 'root', '', '');
+        zynth_db_command('start');
+        $db = zynth_mysqli('');
     }
 
     if (!$db || $db->connect_error) {
@@ -3376,17 +3500,22 @@ if ($action === 'import_step_database' && $_SERVER['REQUEST_METHOD'] === 'POST')
         if (!file_exists($mysqlExe)) $mysqlExe = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'mariadb.exe';
 
         if (file_exists($mysqlExe)) {
-            $cmd = 'cmd.exe /c ""' . $mysqlExe . '" -h 127.0.0.1 -u root "' . $name . '" < "' . $sqlFile . '"" 2>&1';
+            $cmd = 'cmd.exe /c ""' . $mysqlExe . '" -h 127.0.0.1 -P ' . zynth_db_port() . ' -u root "' . $name . '" < "' . $sqlFile . '"" 2>&1';
             @exec($cmd, $sqlOut, $sqlRet);
             $sqlImported = ($sqlRet === 0);
         }
-        if (!$sqlImported) {
+        if (!$sqlImported && !file_exists($mysqlExe)) {
             $rawSql = @file_get_contents($sqlFile);
             if ($rawSql && $db->multi_query($rawSql)) {
                 while ($db->more_results() && $db->next_result()) { /* flush */ }
                 $sqlImported = true;
             }
         }
+    }
+
+    if ($sqlFileName !== '' && !$sqlImported) {
+        echo json_encode(['success' => false, 'error' => "The database file {$sqlFileName} is damaged and could not be imported."]);
+        exit;
     }
 
     // Update wp-config.php DB credentials to local MariaDB
@@ -3397,7 +3526,7 @@ if ($action === 'import_step_database' && $_SERVER['REQUEST_METHOD'] === 'POST')
             $cfg = zynth_import_update_wp_define($cfg, 'DB_NAME', "'" . addslashes($name) . "'");
             $cfg = zynth_import_update_wp_define($cfg, 'DB_USER', "'root'");
             $cfg = zynth_import_update_wp_define($cfg, 'DB_PASSWORD', "''");
-            $cfg = zynth_import_update_wp_define($cfg, 'DB_HOST', "'127.0.0.1'");
+            $cfg = zynth_import_update_wp_define($cfg, 'DB_HOST', "'" . zynth_db_host() . "'");
             @file_put_contents($wpConfig, $cfg);
         }
     }
@@ -3405,7 +3534,7 @@ if ($action === 'import_step_database' && $_SERVER['REQUEST_METHOD'] === 'POST')
     // Rewrite siteurl / home (with WP-CLI serialized search-replace) & purge transients
     $transientsPurged = 0;
     $urlsRewritten = false;
-    $localUrl = "http://localhost/{$name}";
+    $localUrl = zynth_web_base() . "/{$name}";
     $oldSiteUrls = [];
     $tablesRes = @$db->query("SHOW TABLES LIKE '%options'");
     if ($tablesRes && $tablesRes->num_rows > 0) {
@@ -3466,7 +3595,7 @@ if ($action === 'import_step_port' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $ports = zynth_ensure_site_ports([$name], $htdocsPath);
     $assignedPort = $ports[$name] ?? 8081;
-    zynth_sync_wp_port_config($targetDir, $name, $assignedPort);
+    zynth_sync_wp_port_config($targetDir, $name, $assignedPort, true);
     zynth_ensure_autologin_mu($targetDir, $name);
 
     $metaFile = $targetDir . DIRECTORY_SEPARATOR . '.project_meta.json';
@@ -3481,9 +3610,9 @@ if ($action === 'import_step_port' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         'success' => true,
         'name' => $name,
         'port' => $assignedPort,
-        'url' => "http://localhost/{$name}/",
+        'url' => zynth_web_base() . "/{$name}/",
         'port_url' => "http://localhost:{$assignedPort}/",
-        'admin_url' => "http://localhost/zynth/?action=autologin&site=" . rawurlencode($name),
+        'admin_url' => zynth_web_base() . "/zynth/?action=autologin&site=" . rawurlencode($name),
         'message' => "Assigned dedicated local port :{$assignedPort} and synced Apache VirtualHost."
     ]);
     exit;
@@ -3502,31 +3631,6 @@ if ($action === 'import_step_port' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             echo json_encode(['success' => false, 'error' => 'Invalid project folder']);
         }
-        exit;
-    }
-
-    // --- Interactive Daemon Toggle Handler ---
-    if ($action === 'toggle_daemon') {
-        header('Content-Type: application/json; charset=utf-8');
-        $daemon = trim($_REQUEST['daemon'] ?? '');
-        $valid = ['apache', 'mysql', 'php', 'ssl', 'ftp', 'firewall'];
-        if (!in_array($daemon, $valid, true)) {
-            echo json_encode(['success' => false, 'error' => 'Unknown daemon service.']);
-            exit;
-        }
-        $states = zynth_get_daemon_states();
-        $states[$daemon] = !empty($states[$daemon]) ? false : true;
-        zynth_save_daemon_states($states);
-        $activeCount = count(array_filter($states));
-        $serverOnline = (!empty($states['apache']) ? 1 : 0) + (!empty($states['mysql']) ? 1 : 0);
-        echo json_encode([
-            'success' => true,
-            'daemon' => $daemon,
-            'active' => $states[$daemon],
-            'states' => $states,
-            'active_services' => $activeCount,
-            'server_online' => $serverOnline
-        ]);
         exit;
     }
 
@@ -3997,7 +4101,7 @@ PS;
             'database_name' => $dbIncluded ? $dbName : null,
             'database_included' => $dbIncluded,
             'file_count' => $fileCount,
-            'generator' => 'ZynthStack Launchpad 2.6 Enterprise',
+            'generator' => 'ZynthStack Launchpad 2.7',
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
         $zip->addFromString('zynth_export_manifest.json', $manifest);
         $zip->close();
@@ -4262,10 +4366,7 @@ PS;
             flush();
         }
 
-        $appDir = 'C:\Zynth_Stack';
-        if (!is_dir($appDir)) {
-            $appDir = dirname(dirname(__DIR__));
-        }
+        $appDir = dirname(dirname(__DIR__));
 
         // 1. Drop stop.flag to notify Zynth_Stack.exe tray app immediately
         $flagFile = $appDir . DIRECTORY_SEPARATOR . 'stop.flag';
@@ -4282,8 +4383,8 @@ PS;
         }
 
         // 4. Terminate any browser window running sq_hub
-        exec('wmic process where "name=\'chrome.exe\' and commandline like \'%--app=http://localhost/zynth/%\'" call terminate 2>nul');
-        exec('wmic process where "name=\'msedge.exe\' and commandline like \'%--app=http://localhost/zynth/%\'" call terminate 2>nul');
+        exec('wmic process where "name=\'chrome.exe\' and commandline like \'%--app=' . zynth_web_base() . '/zynth/%\'" call terminate 2>nul');
+        exec('wmic process where "name=\'msedge.exe\' and commandline like \'%--app=' . zynth_web_base() . '/zynth/%\'" call terminate 2>nul');
 
         // 5. Final fallback kill if launcher didn't exit
         exec('taskkill /F /IM Zynth_Stack.exe 2>nul');
@@ -4292,7 +4393,7 @@ PS;
 
     if ($action === 'open_backup_folder') {
         $cfgFile = __DIR__ . DIRECTORY_SEPARATOR . 'backup_config.json';
-        $bPath = is_dir('E:\\') ? 'E:\\Zynth_Stack_Backups' : 'C:\\Zynth_Stack\\backups';
+        $bPath = zynth_default_backup_dir();
         if (file_exists($cfgFile)) {
             $cData = json_decode(file_get_contents($cfgFile), true);
             if (!empty($cData['backup_path'])) $bPath = $cData['backup_path'];
@@ -4317,122 +4418,18 @@ PS;
         zynth_require_post_csrf();
         header('Content-Type: application/json; charset=utf-8');
         $do = strtolower(trim($_GET['do'] ?? ''));
-        $rootDir = dirname(dirname(__DIR__));
-        $mysqlExe = $rootDir . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'mysqld.exe';
-        $mysqlAdmin = $rootDir . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'mysqladmin.exe';
-        $myIni = $rootDir . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'my.ini';
-        if (!file_exists($myIni)) $myIni = $rootDir . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'my.ini';
-
-        $mysqlPort = 3306;
-        $cfgFile = $rootDir . DIRECTORY_SEPARATOR . 'config.json';
-        if (file_exists($cfgFile)) {
-            $cfgData = @json_decode(@file_get_contents($cfgFile), true);
-            if (!empty($cfgData['MysqlPort'])) $mysqlPort = (int)$cfgData['MysqlPort'];
-        }
-
-        $isPortUp = function($port) {
-            $fp = @fsockopen('127.0.0.1', (int)$port, $en, $es, 0.35);
-            if (is_resource($fp)) { @fclose($fp); return true; }
-            return false;
-        };
-
-        $cleanMysqlPids = function() use ($rootDir) {
-            $dataDir = $rootDir . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'data';
-            foreach (glob($dataDir . DIRECTORY_SEPARATOR . '*.pid') ?: [] as $pf) {
-                @unlink($pf);
-            }
-        };
-
-        $stopMysql = function() use ($rootDir, $mysqlAdmin, $mysqlPort, $isPortUp, $cleanMysqlPids) {
-            if (file_exists($mysqlAdmin) && $isPortUp($mysqlPort)) {
-                $cmd = escapeshellarg($mysqlAdmin) . ' -h 127.0.0.1 -P ' . (int)$mysqlPort . ' --connect-timeout=2 -u root shutdown 2>NUL';
-                @pclose(@popen('cmd.exe /c ' . $cmd, 'r'));
-                for ($i = 0; $i < 16; $i++) {
-                    if (!$isPortUp($mysqlPort)) break;
-                    usleep(200000);
-                }
-            }
-            if ($isPortUp($mysqlPort)) {
-                $ps = "Get-CimInstance Win32_Process -Filter \"Name='mysqld.exe'\" | Where-Object { \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith('" . str_replace("'", "''", $rootDir) . "', [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue";
-                $b64 = base64_encode(mb_convert_encoding($ps, 'UTF-16LE', 'UTF-8'));
-                @exec('powershell -NoProfile -NonInteractive -EncodedCommand ' . $b64 . ' 2>NUL');
-                usleep(300000);
-            }
-            $cleanMysqlPids();
-            return !$isPortUp($mysqlPort);
-        };
-
-        $startMysql = function() use ($rootDir, $mysqlExe, $myIni, $mysqlPort, $isPortUp, $cleanMysqlPids) {
-            if ($isPortUp($mysqlPort)) return true;
-            if (!file_exists($mysqlExe)) return false;
-            $cleanMysqlPids();
-            $mysqlDir = $rootDir . DIRECTORY_SEPARATOR . 'mysql';
-            $ps = "Start-Process -FilePath '" . str_replace("'", "''", $mysqlExe) . "' -ArgumentList '--defaults-file=" . str_replace("'", "''", $myIni) . "' -WorkingDirectory '" . str_replace("'", "''", $mysqlDir) . "' -WindowStyle Hidden";
-            $b64 = base64_encode(mb_convert_encoding($ps, 'UTF-16LE', 'UTF-8'));
-            @pclose(@popen('powershell -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ' . $b64, 'r'));
-            for ($i = 0; $i < 24; $i++) {
-                if ($isPortUp($mysqlPort)) return true;
-                usleep(250000);
-            }
-            return $isPortUp($mysqlPort);
-        };
-
-        $setAllDaemons = function($active) {
-            $states = [
-                'apache' => (bool)$active,
-                'mysql' => (bool)$active,
-                'php' => (bool)$active,
-                'ssl' => (bool)$active,
-                'ftp' => (bool)$active,
-                'firewall' => (bool)$active
-            ];
-            zynth_save_daemon_states($states);
-            return $states;
-        };
-
-        if ($do === 'stop_all') {
-            $stopMysql();
-            $states = $setAllDaemons(false);
+        if (in_array($do, ['start_all', 'stop_all', 'restart_all'], true)) {
+            $r = zynth_db_command(substr($do, 0, -4));
+            $online = $do === 'stop_all' ? empty($r['ok']) : !empty($r['ok']);
             echo json_encode([
-                'success' => true,
-                'do' => 'stop_all',
-                'mysql_online' => $isPortUp($mysqlPort),
-                'states' => $states,
-                'active_services' => 0,
-                'server_online' => 0,
-                'message' => 'All services paused cleanly. Click Start All anytime to resume.'
-            ]);
-            exit;
-        }
-
-        if ($do === 'start_all') {
-            $mysqlOk = $startMysql();
-            $states = $setAllDaemons(true);
-            echo json_encode([
-                'success' => true,
-                'do' => 'start_all',
-                'mysql_online' => $mysqlOk,
-                'states' => $states,
-                'active_services' => 6,
-                'server_online' => $mysqlOk ? 2 : 1,
-                'message' => $mysqlOk ? 'All server daemons are now online.' : 'Web services active; MariaDB took longer to bind.'
-            ]);
-            exit;
-        }
-
-        if ($do === 'restart_all') {
-            $stopMysql();
-            usleep(300000);
-            $mysqlOk = $startMysql();
-            $states = $setAllDaemons(true);
-            echo json_encode([
-                'success' => true,
-                'do' => 'restart_all',
-                'mysql_online' => $mysqlOk,
-                'states' => $states,
-                'active_services' => 6,
-                'server_online' => $mysqlOk ? 2 : 1,
-                'message' => 'All server daemons restarted cleanly.'
+                'success' => !empty($r['ok']),
+                'do' => $do,
+                'mysql_online' => $online,
+                'port' => (int)($r['port'] ?? 0),
+                'moved' => !empty($r['moved']),
+                'states' => zynth_get_daemon_states(),
+                'message' => empty($r['ok']) || !empty($r['moved']) ? $r['message'] : ['start_all' => 'The database is running.', 'stop_all' => 'The database is stopped. Click Start All to start it again.', 'restart_all' => 'The database was restarted and is running.'][$do],
+                'error' => empty($r['ok']) ? $r['message'] : null
             ]);
             exit;
         }
@@ -4443,21 +4440,14 @@ PS;
 
     if ($action === 'get_server_log') {
         header('Content-Type: application/json; charset=utf-8');
-        $type = $_GET['type'] ?? 'apache';
-        $rootDir = dirname(dirname(__DIR__));
-        $logContent = 'No log entries available.';
-        if ($type === 'apache') {
-            $logFile = $rootDir . DIRECTORY_SEPARATOR . 'apache' . DIRECTORY_SEPARATOR . 'logs' . DIRECTORY_SEPARATOR . 'error.log';
-            if (file_exists($logFile)) {
-                $lines = array_slice(@file($logFile) ?: [], -35);
-                if (!empty($lines)) $logContent = implode('', $lines);
-            }
-        } else {
-            $matches = glob($rootDir . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'data' . DIRECTORY_SEPARATOR . '*.err') ?: [];
-            if (!empty($matches) && file_exists($matches[0])) {
-                $lines = array_slice(@file($matches[0]) ?: [], -35);
-                if (!empty($lines)) $logContent = implode('', $lines);
-            }
+        $isWeb = strpos((string)($_GET['type'] ?? 'apache'), 'apache') === 0;
+        $logFile = zynth_root_dir() . ($isWeb ? '/apache/logs/error.log' : '/mysql/data/mysql_error.log');
+        $logContent = $isWeb ? 'The web server has not written anything yet.' : 'The database has not written anything yet.';
+        $size = is_file($logFile) ? (int)filesize($logFile) : 0;
+        if ($size > 0) {
+            // only the end: this file can be many megabytes
+            $lines = explode("\n", trim((string)@file_get_contents($logFile, false, null, max(0, $size - 16000))));
+            $logContent = ($isWeb ? 'Web server' : 'Database') . " log\n" . str_replace('/', '\\', $logFile) . "\n\n" . mb_convert_encoding(implode("\n", array_slice($lines, -45)), 'UTF-8', 'UTF-8');
         }
         echo json_encode(['success' => true, 'log' => $logContent]);
         exit;
@@ -4546,7 +4536,7 @@ PS;
 
     // 4. DELETE SITE & DATABASE
     if ($action === 'delete_site' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-        @set_time_limit(180);
+        @set_time_limit(900);
         $input = json_decode(file_get_contents('php://input'), true);
         $site = trim(preg_replace('/[^a-zA-Z0-9_\-]/', '', $input['site'] ?? ''));
         $deleteDb = !empty($input['delete_db']);
@@ -4561,49 +4551,23 @@ PS;
         $backupNotice = "";
         $targetDir = realpath($htdocsPath . DIRECTORY_SEPARATOR . $site);
 
-        // OPTIONAL: Automatic Safety Backup before Deletion
+        if ($deleteDb && !getDbConnection()) {
+            echo json_encode(['success' => false, 'error' => 'The database is off, so nothing was deleted. Start the database and try again.']);
+            exit;
+        }
+
+        // Safety backup first. When it cannot be made, nothing is deleted.
         if ($createBackup && $targetDir && is_dir($targetDir)) {
             $cfgFile = __DIR__ . DIRECTORY_SEPARATOR . 'backup_config.json';
             $cfg = file_exists($cfgFile) ? (json_decode(file_get_contents($cfgFile), true) ?: []) : [];
-            $baseBackupPath = $cfg['backup_path'] ?? (is_dir('E:\\') ? 'E:\\Zynth_Stack_Backups' : 'C:\\Zynth_Stack\\backups');
-            $safetyDir = $baseBackupPath . DIRECTORY_SEPARATOR . 'PreDelete_Safety_Backups';
-            @mkdir($safetyDir, 0777, true);
-
-            $ts = date('Y-m-d_H-i-s');
-            $zipName = "SafetyBackup_{$site}_{$ts}.zip";
-            $zipPath = $safetyDir . DIRECTORY_SEPARATOR . $zipName;
-
-            // Dump database to temp file if available
-            $tempSql = $targetDir . DIRECTORY_SEPARATOR . "db_{$site}_backup.sql";
-            $db = getDbConnection();
-            if ($db) {
-                $mysqldump = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'mysql' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'mysqldump.exe';
-                if (!file_exists($mysqldump)) $mysqldump = 'C:\\Zynth_Stack\\mysql\\bin\\mysqldump.exe';
-                if (file_exists($mysqldump)) {
-                    exec(escapeshellarg($mysqldump) . " -u root " . escapeshellarg($dbName) . " > " . escapeshellarg($tempSql) . " 2>&1");
-                }
+            $zipName = "SafetyBackup_{$site}_" . date('Y-m-d_H-i-s') . '.zip';
+            $zipPath = ($cfg['backup_path'] ?? zynth_default_backup_dir()) . DIRECTORY_SEPARATOR . 'PreDelete_Safety_Backups' . DIRECTORY_SEPARATOR . $zipName;
+            $problem = zynth_zip_project($targetDir, $zipPath, $dbName, "db_{$site}_backup.sql");
+            if ($problem !== '') {
+                echo json_encode(['success' => false, 'error' => "Nothing was deleted, because the safety backup did not work. $problem"]);
+                exit;
             }
-
-            // Create ZIP archive of project files + SQL dump
-            if (class_exists('ZipArchive')) {
-                $zip = new ZipArchive();
-                if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true) {
-                    $files = new RecursiveIteratorIterator(
-                        new RecursiveDirectoryIterator($targetDir, RecursiveDirectoryIterator::SKIP_DOTS),
-                        RecursiveIteratorIterator::LEAVES_ONLY
-                    );
-                    foreach ($files as $name => $file) {
-                        if (!$file->isDir()) {
-                            $filePath = $file->getRealPath();
-                            $relativePath = substr($filePath, strlen($targetDir) + 1);
-                            $zip->addFile($filePath, $relativePath);
-                        }
-                    }
-                    $zip->close();
-                    $backupNotice = " (Safety backup saved: $zipName)";
-                }
-            }
-            if (file_exists($tempSql)) @unlink($tempSql);
+            $backupNotice = " (Safety backup saved: $zipName)";
         }
 
         // 1. Drop MySQL database unconditionally if requested
@@ -4668,13 +4632,8 @@ PS;
         // Ensure MariaDB is running before creating database
         $db = getDbConnection();
         if (!$db) {
-            $serverDir = dirname($htdocsPath);
-            $vbs = $serverDir . DIRECTORY_SEPARATOR . 'start_silent.vbs';
-            if (file_exists($vbs)) {
-                @exec("wscript.exe " . escapeshellarg($vbs));
-                usleep(1500000);
-            }
-            $db = @new mysqli('127.0.0.1', 'root', '', '');
+            zynth_db_command('start');
+            $db = zynth_mysqli('');
         }
 
         if ($createDb || $type === 'wordpress') {
@@ -4734,7 +4693,7 @@ PS;
                 $conf = str_replace('database_name_here', $name, $conf);
                 $conf = str_replace('username_here', 'root', $conf);
                 $conf = str_replace('password_here', '', $conf);
-                $conf = str_replace('localhost', '127.0.0.1', $conf);
+                $conf = str_replace('localhost', zynth_db_host(), $conf);
 
                 // Replace dummy salts with true 64-char random keys (any spacing in wp-config-sample.php)
                 $conf = zynth_replace_placeholder_salts($conf);
@@ -4756,7 +4715,7 @@ PS;
             $cliCode = "<?php\n"
                 . "define('WP_INSTALLING', true);\n"
                 . "define('WP_HTTP_BLOCK_EXTERNAL', true);\n"
-                . "\$_SERVER['HTTP_HOST'] = 'localhost';\n"
+                . "\$_SERVER['HTTP_HOST'] = '" . zynth_web_host() . "';\n"
                 . "\$_SERVER['REQUEST_URI'] = '/" . $name . "/';\n"
                 . "\$_SERVER['SERVER_PROTOCOL'] = 'HTTP/1.1';\n"
                 . "require_once __DIR__ . '/wp-load.php';\n"
@@ -4770,6 +4729,15 @@ PS;
                 exec(escapeshellarg($phpExe) . " " . escapeshellarg($cliScript) . " 2>&1", $instOut, $instRet);
             }
             @unlink($cliScript);
+
+            // A half-made website is never called a success: files, settings and database must be there.
+            $made = zynth_mysqli($name);
+            $hasTables = !$made->connect_error && ($q = @$made->query("SHOW TABLES LIKE '%options'")) && $q->num_rows > 0;
+            if (!$hasTables || !is_file($targetDir . DIRECTORY_SEPARATOR . 'wp-load.php') || !is_file($wpConfig)) {
+                @exec('cmd.exe /c rmdir /s /q ' . escapeshellarg($targetDir));
+                echo json_encode(['success' => false, 'error' => 'WordPress could not be set up, so the unfinished website was removed again. Check the free space on your drive and try once more.']);
+                exit;
+            }
 
             // Store Project Metadata Credentials for Instant Dashboard Access
             $meta = [
@@ -4807,7 +4775,7 @@ PS;
                 'wp_pending_version' => $wpSource['pending'] ?? null,
                 'message' => "WordPress site '$name' (v$installedWpVer) created and auto-configured!"
                     . (!empty($wpSource['pending']) ? " WordPress {$wpSource['pending']} is still downloading in the background; new projects will use it once it is ready." : ''),
-                'url' => "http://localhost/zynth/?action=autologin&site=" . rawurlencode($name)
+                'url' => zynth_web_base() . "/zynth/?action=autologin&site=" . rawurlencode($name)
             ]);
             exit;
         } else {
@@ -4819,7 +4787,7 @@ PS;
             echo json_encode([
                 'success' => true,
                 'message' => "Project '$name' created successfully!",
-                'url' => "http://localhost/$name/"
+                'url' => zynth_web_base() . "/$name/"
             ]);
             exit;
         }
@@ -4828,7 +4796,7 @@ PS;
     // 6. GET & SAVE BACKUP CONFIG & TARGET PATHS
     if ($action === 'get_backup_config') {
         $cfgFile = __DIR__ . DIRECTORY_SEPARATOR . 'backup_config.json';
-        $defDrive = is_dir('E:\\') ? 'E:\\Zynth_Stack_Backups' : (is_dir('D:\\') ? 'D:\\Zynth_Stack_Backups' : 'C:\\Zynth_Stack\\backups');
+        $defDrive = zynth_default_backup_dir();
         $def = [
             'backup_path' => $defDrive,
             'active_target' => 'gdrive',
@@ -4921,7 +4889,7 @@ PS;
                 }
             }
             if (!$found) {
-                $targetPath = $cfg['backup_path'] ?? (is_dir('E:\\') ? 'E:\\Zynth_Stack_Backups' : (dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'backups'));
+                $targetPath = $cfg['backup_path'] ?? zynth_default_backup_dir();
                 $targetLabel = 'Local Hard Drive';
             }
         }
@@ -4934,7 +4902,13 @@ PS;
             exit;
         }
 
+        if (!getDbConnection()) {
+            echo json_encode(['success' => false, 'error' => 'The database is off, so nothing was backed up. Your older backups are unchanged. Start the database and try again.']);
+            exit;
+        }
+
         $backedCount = 0;
+        $failed = [];
         $scan = glob($htdocsPath . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR) ?: [];
 
         foreach ($scan as $dir) {
@@ -4946,12 +4920,13 @@ PS;
 
             // 1. Dump MySQL Database
             $sqlFile = $projBackupDir . DIRECTORY_SEPARATOR . "{$base}_database.sql";
-            dumpDatabaseToFile($base, $sqlFile);
+            $dbState = zynth_save_site_db($base, $sqlFile);
 
             // 2. Sync Files
             $destFilesDir = $projBackupDir . DIRECTORY_SEPARATOR . "htdocs_files";
             @mkdir($destFilesDir, 0777, true);
             exec("cmd.exe /c xcopy /E /I /Y /Q " . escapeshellarg($dir) . " " . escapeshellarg($destFilesDir), $xcOut, $xcRet);
+            if ($dbState === 'failed' || $xcRet > 1) { $failed[] = $base; continue; }
 
             // 3. Metadata
             $manifest = [
@@ -4959,10 +4934,16 @@ PS;
                 'target' => $targetLabel,
                 'backup_time' => date('Y-m-d H:i:s'),
                 'source_path' => $dir,
-                'db_exported' => file_exists($sqlFile)
+                'db_exported' => $dbState === 'ok'
             ];
             file_put_contents($projBackupDir . DIRECTORY_SEPARATOR . "backup_info.json", json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
             $backedCount++;
+        }
+
+        if ($failed) {
+            echo json_encode(['success' => false, 'failed' => $failed, 'count' => $backedCount, 'path' => $targetPath,
+                'error' => "$backedCount projects are backed up, but these are not complete: " . implode(', ', $failed) . '. Check the free space and close programs that use them, then try again.']);
+            exit;
         }
 
         $cfg['last_backup'] = date('Y-m-d H:i:s');
@@ -5037,30 +5018,24 @@ PS;
 
         $destDir = $htdocsPath . DIRECTORY_SEPARATOR . $targetSite;
 
-        // Take instant safety snapshot if target directory currently exists
-        if (is_dir($destDir)) {
-            $snapBase = is_dir('E:\\') ? 'E:\Zynth_Stack_Backups' : (dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'backups');
-            $snapDir = $snapBase . DIRECTORY_SEPARATOR . 'PreRestore_Snapshots';
-            @mkdir($snapDir, 0777, true);
-            $snapZip = $snapDir . DIRECTORY_SEPARATOR . "PreRestore_{$targetSite}_" . date('Y-m-d_H-i-s') . ".zip";
-            if (class_exists('ZipArchive')) {
-                $zip = new ZipArchive();
-                if ($zip->open($snapZip, ZipArchive::CREATE) === TRUE) {
-                    $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($destDir, FilesystemIterator::SKIP_DOTS));
-                    foreach ($files as $f) {
-                        if ($f->isFile()) {
-                            $local = substr($f->getPathname(), strlen($destDir) + 1);
-                            $zip->addFile($f->getPathname(), $local);
-                        }
-                    }
-                    $zip->close();
-                }
-            }
+        if ($restoreDb && !getDbConnection()) {
+            echo json_encode(['success' => false, 'error' => 'The database is off, so nothing was restored. Start the database and try again.']);
+            exit;
         }
 
-        $restoredFiles = false;
-        $restoredDb = false;
+        // Safety copy (files and database) of what is there now. Without it, nothing is overwritten.
+        $snapNote = '';
+        if (is_dir($destDir)) {
+            $snapZip = zynth_default_backup_dir() . DIRECTORY_SEPARATOR . 'PreRestore_Snapshots' . DIRECTORY_SEPARATOR . "PreRestore_{$targetSite}_" . date('Y-m-d_H-i-s') . '.zip';
+            $problem = zynth_zip_project($destDir, $snapZip, $targetSite, "db_{$targetSite}_backup.sql");
+            if ($problem !== '') {
+                echo json_encode(['success' => false, 'error' => "Nothing was restored, because the safety copy did not work. $problem"]);
+                exit;
+            }
+            $snapNote = " What was there before is saved in $snapZip.";
+        }
 
+        $sqlFound = false;
         // A) Restore from FOLDER
         if (is_dir($sourcePath)) {
             if ($restoreFiles) {
@@ -5069,7 +5044,7 @@ PS;
                 if (!is_dir($srcFiles)) $srcFiles = $sourcePath;
 
                 exec("cmd.exe /c xcopy /E /I /Y /Q " . escapeshellarg($srcFiles) . " " . escapeshellarg($destDir), $xcOut, $xcRet);
-                $restoredFiles = is_dir($destDir);
+                $restoredFiles = $xcRet <= 1;
             }
 
             if ($restoreDb) {
@@ -5079,6 +5054,7 @@ PS;
                     $targetSql = $sqlCandidates[0];
                 }
                 if (file_exists($targetSql)) {
+                    $sqlFound = true;
                     $restoredDb = importSqlFileToDatabase($targetSite, $targetSql);
                 }
             }
@@ -5089,18 +5065,18 @@ PS;
                 $zip = new ZipArchive();
                 if ($zip->open($sourcePath) === TRUE) {
                     @mkdir($destDir, 0777, true);
-                    $zip->extractTo($destDir);
+                    $restoredFiles = $zip->extractTo($destDir);
                     $zip->close();
                     $nestedFiles = $destDir . DIRECTORY_SEPARATOR . 'files';
                     if (is_dir($nestedFiles) && !file_exists($destDir . DIRECTORY_SEPARATOR . 'wp-load.php') && (file_exists($nestedFiles . DIRECTORY_SEPARATOR . 'wp-load.php') || file_exists($nestedFiles . DIRECTORY_SEPARATOR . 'index.php'))) {
                         exec("cmd.exe /c xcopy /E /I /Y /Q " . escapeshellarg($nestedFiles) . " " . escapeshellarg($destDir));
                         exec("cmd.exe /c rmdir /S /Q " . escapeshellarg($nestedFiles));
                     }
-                    $restoredFiles = true;
 
                     if ($restoreDb) {
                         $foundSqls = glob($destDir . DIRECTORY_SEPARATOR . '*.sql') ?: [];
                         if (!empty($foundSqls)) {
+                            $sqlFound = true;
                             foreach ($foundSqls as $fsql) {
                                 $restoredDb = importSqlFileToDatabase($targetSite, $fsql);
                                 @unlink($fsql); // Clean up SQL dump from webroot
@@ -5117,17 +5093,27 @@ PS;
             $cfgContent = file_get_contents($wpConfig);
             // Replace DB_NAME with $targetSite
             $cfgContent = preg_replace('/define\\(\\s*[\\\'\"]DB_NAME[\\\'\"]\\s*,\\s*[\\\'\"][^\\\'\"]+[\\\'\"]\\s*\\);/', "define('DB_NAME', '{$targetSite}');", $cfgContent);
+            $cfgContent = zynth_import_update_wp_define($cfgContent, 'DB_HOST', "'" . zynth_db_host() . "'");
             file_put_contents($wpConfig, $cfgContent);
 
             // Update WordPress wp_options siteurl & home + port config
             $conn = getDbConnection();
-            if ($conn) {
-                @$conn->select_db($targetSite);
-                $localUrl = "http://localhost/{$targetSite}";
+            $oldUrl = '';
+            if ($conn && $restoredDb && @$conn->select_db($targetSite)) {
+                $localUrl = zynth_web_base() . "/{$targetSite}";
+                $oldRes = @$conn->query("SELECT option_value FROM wp_options WHERE option_name = 'home' LIMIT 1");
+                $oldUrl = rtrim((string)(($oldRes ? $oldRes->fetch_row() : null)[0] ?? ''), '/');
                 @$conn->query("UPDATE wp_options SET option_value = '{$localUrl}' WHERE option_name IN ('siteurl', 'home')");
             }
             $ports = zynth_ensure_site_ports([$targetSite], $htdocsPath);
-            zynth_sync_wp_port_config($destDir, $targetSite, $ports[$targetSite] ?? 8081);
+            zynth_sync_wp_port_config($destDir, $targetSite, $ports[$targetSite] ?? 8081, true);
+            // Restored under another name: correct the links inside pages too.
+            $phpExe = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'php' . DIRECTORY_SEPARATOR . 'php.exe';
+            $wpCliPhar = dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'scripts' . DIRECTORY_SEPARATOR . 'wp-cli.phar';
+            if (preg_match('#^https?://#i', $oldUrl) && $oldUrl !== $localUrl && is_file($phpExe) && is_file($wpCliPhar)) {
+                @exec(escapeshellarg($phpExe) . ' ' . escapeshellarg($wpCliPhar) . ' search-replace ' . escapeshellarg($oldUrl) . ' ' . escapeshellarg($localUrl)
+                    . ' --path=' . escapeshellarg($destDir) . ' --all-tables --skip-columns=guid --allow-root 2>&1');
+            }
             $htFile = $destDir . DIRECTORY_SEPARATOR . '.htaccess';
             if (file_exists($htFile)) {
                 $ht = @file_get_contents($htFile);
@@ -5138,11 +5124,21 @@ PS;
             }
         }
 
+        if (($restoreFiles && !$restoredFiles) || ($sqlFound && !$restoredDb)) {
+            echo json_encode([
+                'success' => false,
+                'error' => (($restoreFiles && !$restoredFiles) ? 'Not all files could be restored.' : 'The database in this backup is empty or damaged and could not be restored.') . $snapNote,
+                'restored_files' => $restoredFiles,
+                'restored_db' => $restoredDb
+            ]);
+            exit;
+        }
+
         echo json_encode([
             'success' => true,
-            'message' => "Project '{$targetSite}' restored successfully! Files and database are ready.",
+            'message' => "Project '{$targetSite}' restored successfully! " . ($restoredDb ? 'Files and database are ready.' : 'The files are ready. This backup has no database.'),
             'site' => $targetSite,
-            'url' => "http://localhost/{$targetSite}/",
+            'url' => zynth_web_base() . "/{$targetSite}/",
             'restored_files' => $restoredFiles,
             'restored_db' => $restoredDb
         ]);
@@ -5168,7 +5164,7 @@ PS;
             if ($vc && preg_match('/\$wp_version\s*=\s*[\'"]([^\'"]+)[\'"]/', $vc, $vm)) $wpVer = $vm[1];
         }
         $sizeMb = getFolderSizeMb($siteDir);
-        $siteUrl = "http://localhost/" . rawurlencode($site) . "/";
+        $siteUrl = zynth_web_base() . "/" . rawurlencode($site) . "/";
         $loginUrl = $isWp ? ($siteUrl . "wp-login.php") : $siteUrl;
 
         $dbOk = false;
@@ -5204,7 +5200,7 @@ PS;
                 $cliFile = $siteDir . DIRECTORY_SEPARATOR . '_zynth_client_user.php';
                 $cliPhp = "<?php\n"
                     . "define('WP_HTTP_BLOCK_EXTERNAL', true);\n"
-                    . "\$_SERVER['HTTP_HOST'] = 'localhost';\n"
+                    . "\$_SERVER['HTTP_HOST'] = '" . zynth_web_host() . "';\n"
                     . "\$_SERVER['REQUEST_URI'] = '/" . addslashes($site) . "/';\n"
                     . "require_once __DIR__ . '/wp-load.php';\n"
                     . "\$u = get_user_by('login', '" . $username . "');\n"
@@ -5308,7 +5304,7 @@ PS;
         $tokenFile = $tempDir . '/zynth_autologin_' . md5($site) . '.json';
         @file_put_contents($tokenFile, json_encode(['hash' => hash('sha256', $rawToken), 'expires' => time() + 60]));
         $targetPage = (($_GET['target'] ?? '') === 'themes') ? 'themes.php' : ((($_GET['target'] ?? '') === 'plugins') ? 'plugins.php' : '');
-        $directAdminUrl = "http://localhost/" . rawurlencode($site) . "/wp-admin/" . $targetPage . "?zynth_auth=" . rawurlencode($rawToken);
+        $directAdminUrl = zynth_web_base() . "/" . rawurlencode($site) . "/wp-admin/" . $targetPage . "?zynth_auth=" . rawurlencode($rawToken);
         header("Location: $directAdminUrl", true, 302);
         exit;
     }
@@ -5464,7 +5460,7 @@ PS;
         dumpDatabaseToFile($site, $tempSql);
         if (file_exists($tempSql)) {
             $sqlContent = file_get_contents($tempSql);
-            $localUrl1 = "http://localhost/$site";
+            $localUrl1 = zynth_web_base() . "/$site";
             $localUrl2 = "http://127.0.0.1/$site";
             $sqlContent = str_replace([$localUrl1, $localUrl2], $liveDomain, $sqlContent);
             file_put_contents($tempSql, $sqlContent);
@@ -5617,13 +5613,8 @@ PS;
         // Step 1: Ensure MariaDB / MySQL service is running
         $db = getDbConnection();
         if (!$db) {
-            $serverDir = dirname($htdocsPath);
-            $vbs = $serverDir . DIRECTORY_SEPARATOR . 'start_silent.vbs';
-            if (file_exists($vbs)) {
-                @exec("wscript.exe " . escapeshellarg($vbs));
-                usleep(1500000);
-            }
-            $db = @new mysqli('127.0.0.1', 'root', '', '');
+            zynth_db_command('start');
+            $db = zynth_mysqli('');
             if ($db && !$db->connect_error) {
                 $actionsTaken[] = 'Database service was offline; MariaDB was started automatically.';
             }
@@ -5632,7 +5623,7 @@ PS;
         if (!$db || $db->connect_error) {
             echo json_encode([
                 'success' => false,
-                'error' => 'MariaDB/MySQL server is not responding on port 3306. Please restart database services.'
+                'error' => 'MariaDB/MySQL server is not responding on port ' . zynth_db_port() . '. Please restart database services.'
             ]);
             exit;
         }
@@ -5648,7 +5639,7 @@ PS;
                 $conf = str_replace('database_name_here', $site, $conf);
                 $conf = str_replace('username_here', 'root', $conf);
                 $conf = str_replace('password_here', '', $conf);
-                $conf = str_replace('localhost', '127.0.0.1', $conf);
+                $conf = str_replace('localhost', zynth_db_host(), $conf);
                 $headerDefs = "<?php\n"
                     . "if (!defined('WPLANG')) define('WPLANG', '');\n"
                     . "if (!defined('COOKIE_DOMAIN')) define('COOKIE_DOMAIN', false);\n"
@@ -5668,7 +5659,7 @@ PS;
                 }
                 $cfgUpdated = false;
                 if (strpos($cfg, "'localhost'") !== false) {
-                    $cfg = str_replace("'localhost'", "'127.0.0.1'", $cfg);
+                    $cfg = str_replace("'localhost'", "'" . zynth_db_host() . "'", $cfg);
                     $cfgUpdated = true;
                 }
                 if (strpos($cfg, 'FS_METHOD') === false) {
@@ -5711,7 +5702,7 @@ PS;
                 $cliCode = "<?php\n"
                     . "define('WP_INSTALLING', true);\n"
                     . "define('WP_HTTP_BLOCK_EXTERNAL', true);\n"
-                    . "\$_SERVER['HTTP_HOST'] = 'localhost';\n"
+                    . "\$_SERVER['HTTP_HOST'] = '" . zynth_web_host() . "';\n"
                     . "\$_SERVER['REQUEST_URI'] = '/" . $site . "/';\n"
                     . "\$_SERVER['SERVER_PROTOCOL'] = 'HTTP/1.1';\n"
                     . "require_once __DIR__ . '/wp-load.php';\n"
@@ -5743,8 +5734,8 @@ PS;
                 'healed_local' => true,
                 'is_live_configured' => $isLiveConfigured,
                 'site' => $site,
-                'site_url' => "http://localhost/$site/",
-                'admin_url' => "http://localhost/$site/wp-admin/",
+                'site_url' => zynth_web_base() . "/$site/",
+                'admin_url' => zynth_web_base() . "/$site/wp-admin/",
                 'actions_taken' => $actionsTaken,
                 'message_ur' => 'Diagnostics complete: all local configuration issues resolved!',
                 'message_en' => 'Doctor successfully diagnosed and healed all local database and table issues!'
@@ -5759,8 +5750,8 @@ PS;
                 'healed_local' => false,
                 'is_live_configured' => false,
                 'site' => $site,
-                'site_url' => "http://localhost/$site/",
-                'admin_url' => "http://localhost/$site/wp-admin/",
+                'site_url' => zynth_web_base() . "/$site/",
+                'admin_url' => zynth_web_base() . "/$site/wp-admin/",
                 'title_ur' => 'Local Health: 100% Active & Verified',
                 'title_en' => 'Local Health: 100% Verified Operational',
                 'guide_ur' => 'Your local website, MariaDB database, and server connections are healthy and running.',
@@ -5915,9 +5906,9 @@ foreach ($rawDirs as $dir) {
     }
 
     if ($isWp) {
-        $adminUrl = $isInstalledWp ? "http://localhost/" . rawurlencode($base) . "/wp-admin/" : "http://localhost/" . rawurlencode($base) . "/wp-admin/install.php?step=1";
+        $adminUrl = $isInstalledWp ? zynth_web_base() . "/" . rawurlencode($base) . "/wp-admin/" : zynth_web_base() . "/" . rawurlencode($base) . "/wp-admin/install.php?step=1";
     } else {
-        $adminUrl = "http://localhost/" . rawurlencode($base) . "/";
+        $adminUrl = zynth_web_base() . "/" . rawurlencode($base) . "/";
     }
 
     $sitePort = $zynthPorts[$base] ?? 8081;
@@ -5944,20 +5935,20 @@ foreach ($rawDirs as $dir) {
         'is_installed' => $isInstalledWp,
         'size_mb' => $sizeMb,
         'port' => (int)($zynthPorts[$base] ?? 8081),
-        'url' => "http://localhost/" . rawurlencode($base) . "/",
+        'url' => zynth_web_base() . "/" . rawurlencode($base) . "/",
         'admin_url' => "?action=autologin&site=" . rawurlencode($base) . "&csrf=" . rawurlencode(zynth_csrf_token())
     ];
 }
 
 $siteCount = count($sites);
 $serverOnlineCount = (!empty($daemonStates['apache']) ? 1 : 0) + (($dbOnline && !empty($daemonStates['mysql'])) ? 1 : 0);
-$publishedCount = 0;
-$activeServicesCount = count(array_filter($daemonStates));
+$activeServicesCount = 1 + $serverOnlineCount;
 $localWpVersions = array_values(array_unique(array_filter(array_map(function($item) { return $item['wp_version'] ?? ''; }, $sites))));
-$localWpVerDisplay = !empty($localWpVersions) ? ('v' . $localWpVersions[0]) : 'Not Installed';
+usort($localWpVersions, function ($a, $b) { return version_compare($b, $a); });
+    $localWpVerDisplay = !empty($localWpVersions) ? ('v' . $localWpVersions[0]) : 'Not Installed';
 $backupCfgFile = __DIR__ . DIRECTORY_SEPARATOR . 'backup_config.json';
 $backupCfgData = file_exists($backupCfgFile) ? (json_decode(@file_get_contents($backupCfgFile), true) ?: []) : [];
-$defaultBackupDir = $backupCfgData['backup_path'] ?? (is_dir('E:/') ? 'E:\\Zynth_Stack_Backups' : (dirname($htdocsPath) . DIRECTORY_SEPARATOR . 'backups'));
+$defaultBackupDir = $backupCfgData['backup_path'] ?? zynth_default_backup_dir();
 $totalSizeGb = round($totalSizeMb / 1024, 2);
 if ($totalSizeGb < 0.1) $totalSizeDisplay = round($totalSizeMb, 1) . ' MB';
 else $totalSizeDisplay = $totalSizeGb . ' GB';
@@ -5977,11 +5968,11 @@ $dbStorageDisplay = '0 MB';
 
 $t0 = microtime(true);
 $mysqli = null;
-$probeFp = @fsockopen('127.0.0.1', 3306, $probeErrNo, $probeErrStr, 0.2);
+$probeFp = zynth_db_probe();
 if (is_resource($probeFp)) {
     @fclose($probeFp);
     try {
-        $mysqli = @new mysqli('127.0.0.1', 'root', '', '', 3306);
+        $mysqli = zynth_mysqli('');
     } catch (Throwable $e) {
         $mysqli = null;
     }
@@ -6122,9 +6113,8 @@ function runZynthAntiSluggishnessSweep($htdocsPath) {
 }
 $zynthSettingsFile = __DIR__ . DIRECTORY_SEPARATOR . 'zynth_settings.json';
 $zynthSavedSettings = file_exists($zynthSettingsFile) ? (@json_decode(@file_get_contents($zynthSettingsFile), true) ?: []) : [];
-$activeTheme = preg_replace('/[^a-zA-Z0-9_\-]/', '', $zynthSavedSettings['theme'] ?? '') ?: 'cyberpunk';
+$activeTheme = preg_replace('/[^a-zA-Z0-9_\-]/', '', $zynthSavedSettings['theme'] ?? '') ?: 'prism';
 $activePerfMode = preg_replace('/[^a-zA-Z0-9_\-]/', '', $zynthSavedSettings['perf_mode'] ?? '') ?: 'high';
-$telemetryOptIn = !isset($zynthSavedSettings['telemetry_opt_in']) || ($zynthSavedSettings['telemetry_opt_in'] !== '0' && $zynthSavedSettings['telemetry_opt_in'] !== false && $zynthSavedSettings['telemetry_opt_in'] !== 0);
 ?>
 
 <!DOCTYPE html>
@@ -7845,16 +7835,16 @@ $telemetryOptIn = !isset($zynthSavedSettings['telemetry_opt_in']) || ($zynthSave
             color: #059669 !important;
         }
 
-        html[data-theme="cyber_ivory"] .toast-notification {
+        html[data-theme="cyber_ivory"] .toast-notification, html[data-theme="prism"] .toast-notification {
             background: #FAF5FF !important;
             color: #3B0764 !important;
             border: 1.5px solid rgba(147, 51, 234, 0.55) !important;
             box-shadow: 0 12px 36px rgba(59, 7, 100, 0.22), 0 0 20px rgba(147, 51, 234, 0.3) !important;
         }
-        html[data-theme="cyber_ivory"] .toast-notification .toast-text {
+        html[data-theme="cyber_ivory"] .toast-notification .toast-text, html[data-theme="prism"] .toast-notification .toast-text {
             color: #3B0764 !important;
         }
-        html[data-theme="cyber_ivory"] .toast-notification .toast-icon {
+        html[data-theme="cyber_ivory"] .toast-notification .toast-icon, html[data-theme="prism"] .toast-notification .toast-icon {
             color: #9333EA !important;
         }
 
@@ -8747,7 +8737,7 @@ html[data-theme="mint_light"] {
 }
 
 /* 8. Cyber Ivory (Warm Porcelain Light) */
-html[data-theme="cyber_ivory"] {
+html[data-theme="cyber_ivory"], html[data-theme="prism"] {
     --bg-top-left: #FAF8F5;
     --bg-center: #FFFDF9;
     --bg-top-right: #F3EFEA;
@@ -8846,13 +8836,13 @@ html[data-theme="solar_dusk"] {
 /* Light-mode text contrast overrides for Solaris, Mint Horizon, Cyber Ivory */
 html[data-theme="solaris"] body,
 html[data-theme="mint_light"] body,
-html[data-theme="cyber_ivory"] body {
+html[data-theme="cyber_ivory"] body, html[data-theme="prism"] body {
     background: linear-gradient(135deg, var(--bg-top-left), var(--bg-center), var(--bg-top-right)) !important;
     color: var(--text-primary) !important;
 }
 html[data-theme="solaris"] .sidebar,
 html[data-theme="mint_light"] .sidebar,
-html[data-theme="cyber_ivory"] .sidebar {
+html[data-theme="cyber_ivory"] .sidebar, html[data-theme="prism"] .sidebar {
     background: rgba(255, 255, 255, 0.85) !important;
     border-right: 1px solid rgba(148, 163, 184, 0.25) !important;
 }
@@ -8860,8 +8850,8 @@ html[data-theme="solaris"] .nav-item a,
 html[data-theme="solaris"] .nav-item button,
 html[data-theme="mint_light"] .nav-item a,
 html[data-theme="mint_light"] .nav-item button,
-html[data-theme="cyber_ivory"] .nav-item a,
-html[data-theme="cyber_ivory"] .nav-item button {
+html[data-theme="cyber_ivory"] .nav-item a, html[data-theme="prism"] .nav-item a,
+html[data-theme="cyber_ivory"] .nav-item button, html[data-theme="prism"] .nav-item button {
     color: var(--text-secondary) !important;
 }
 html[data-theme="solaris"] .stat-value,
@@ -8874,23 +8864,23 @@ html[data-theme="mint_light"] h1,
 html[data-theme="mint_light"] h2,
 html[data-theme="mint_light"] .project-title,
 html[data-theme="mint_light"] .service-title,
-html[data-theme="cyber_ivory"] .stat-value,
-html[data-theme="cyber_ivory"] h1,
-html[data-theme="cyber_ivory"] h2,
-html[data-theme="cyber_ivory"] .project-title,
-html[data-theme="cyber_ivory"] .service-title {
+html[data-theme="cyber_ivory"] .stat-value, html[data-theme="prism"] .stat-value,
+html[data-theme="cyber_ivory"] h1, html[data-theme="prism"] h1,
+html[data-theme="cyber_ivory"] h2, html[data-theme="prism"] h2,
+html[data-theme="cyber_ivory"] .project-title, html[data-theme="prism"] .project-title,
+html[data-theme="cyber_ivory"] .service-title, html[data-theme="prism"] .service-title {
     color: var(--text-pure) !important;
 }
 html[data-theme="solaris"] .window-titlebar,
 html[data-theme="mint_light"] .window-titlebar,
-html[data-theme="cyber_ivory"] .window-titlebar {
+html[data-theme="cyber_ivory"] .window-titlebar, html[data-theme="prism"] .window-titlebar {
     background: rgba(255, 255, 255, 0.92) !important;
     color: var(--text-secondary) !important;
     border-bottom: 1px solid rgba(148, 163, 184, 0.25) !important;
 }
 html[data-theme="solaris"] .window-titlebar span:first-child,
 html[data-theme="mint_light"] .window-titlebar span:first-child,
-html[data-theme="cyber_ivory"] .window-titlebar span:first-child {
+html[data-theme="cyber_ivory"] .window-titlebar span:first-child, html[data-theme="prism"] .window-titlebar span:first-child {
     color: var(--text-pure) !important;
 }
 html[data-theme="cyber_hybrid"] .stat-value,
@@ -9006,17 +8996,17 @@ html[data-theme="mint_light"] .settings-card-title,
 html[data-theme="mint_light"] .settings-row-label,
 html[data-theme="mint_light"] .global-asset-name,
 html[data-theme="mint_light"] .pc-spec-value,
-html[data-theme="cyber_ivory"] .brand-title-main,
-html[data-theme="cyber_ivory"] h1,
-html[data-theme="cyber_ivory"] h2,
-html[data-theme="cyber_ivory"] h3,
-html[data-theme="cyber_ivory"] h4,
-html[data-theme="cyber_ivory"] .modal-title,
-html[data-theme="cyber_ivory"] .settings-suite-title,
-html[data-theme="cyber_ivory"] .settings-card-title,
-html[data-theme="cyber_ivory"] .settings-row-label,
-html[data-theme="cyber_ivory"] .global-asset-name,
-html[data-theme="cyber_ivory"] .pc-spec-value {
+html[data-theme="cyber_ivory"] .brand-title-main, html[data-theme="prism"] .brand-title-main,
+html[data-theme="cyber_ivory"] h1, html[data-theme="prism"] h1,
+html[data-theme="cyber_ivory"] h2, html[data-theme="prism"] h2,
+html[data-theme="cyber_ivory"] h3, html[data-theme="prism"] h3,
+html[data-theme="cyber_ivory"] h4, html[data-theme="prism"] h4,
+html[data-theme="cyber_ivory"] .modal-title, html[data-theme="prism"] .modal-title,
+html[data-theme="cyber_ivory"] .settings-suite-title, html[data-theme="prism"] .settings-suite-title,
+html[data-theme="cyber_ivory"] .settings-card-title, html[data-theme="prism"] .settings-card-title,
+html[data-theme="cyber_ivory"] .settings-row-label, html[data-theme="prism"] .settings-row-label,
+html[data-theme="cyber_ivory"] .global-asset-name, html[data-theme="prism"] .global-asset-name,
+html[data-theme="cyber_ivory"] .pc-spec-value, html[data-theme="prism"] .pc-spec-value {
     color: var(--text-pure) !important;
 }
 
@@ -9042,17 +9032,17 @@ html[data-theme="mint_light"] .settings-nav-item,
 html[data-theme="mint_light"] .form-group label,
 html[data-theme="mint_light"] .pc-spec-label,
 html[data-theme="mint_light"] .global-asset-sub,
-html[data-theme="cyber_ivory"] .brand-title-studio,
-html[data-theme="cyber_ivory"] .stat-label,
-html[data-theme="cyber_ivory"] .service-meta,
-html[data-theme="cyber_ivory"] .project-meta,
-html[data-theme="cyber_ivory"] .modal-subtitle,
-html[data-theme="cyber_ivory"] .settings-card-desc,
-html[data-theme="cyber_ivory"] .settings-row-desc,
-html[data-theme="cyber_ivory"] .settings-nav-item,
-html[data-theme="cyber_ivory"] .form-group label,
-html[data-theme="cyber_ivory"] .pc-spec-label,
-html[data-theme="cyber_ivory"] .global-asset-sub {
+html[data-theme="cyber_ivory"] .brand-title-studio, html[data-theme="prism"] .brand-title-studio,
+html[data-theme="cyber_ivory"] .stat-label, html[data-theme="prism"] .stat-label,
+html[data-theme="cyber_ivory"] .service-meta, html[data-theme="prism"] .service-meta,
+html[data-theme="cyber_ivory"] .project-meta, html[data-theme="prism"] .project-meta,
+html[data-theme="cyber_ivory"] .modal-subtitle, html[data-theme="prism"] .modal-subtitle,
+html[data-theme="cyber_ivory"] .settings-card-desc, html[data-theme="prism"] .settings-card-desc,
+html[data-theme="cyber_ivory"] .settings-row-desc, html[data-theme="prism"] .settings-row-desc,
+html[data-theme="cyber_ivory"] .settings-nav-item, html[data-theme="prism"] .settings-nav-item,
+html[data-theme="cyber_ivory"] .form-group label, html[data-theme="prism"] .form-group label,
+html[data-theme="cyber_ivory"] .pc-spec-label, html[data-theme="prism"] .pc-spec-label,
+html[data-theme="cyber_ivory"] .global-asset-sub, html[data-theme="prism"] .global-asset-sub {
     color: var(--text-secondary) !important;
 }
 
@@ -9066,11 +9056,11 @@ html[data-theme="mint_light"] .nav-item.active button,
 html[data-theme="mint_light"] .nav-item a:hover,
 html[data-theme="mint_light"] .nav-item button:hover,
 html[data-theme="mint_light"] .settings-nav-item.active,
-html[data-theme="cyber_ivory"] .nav-item.active a,
-html[data-theme="cyber_ivory"] .nav-item.active button,
-html[data-theme="cyber_ivory"] .nav-item a:hover,
-html[data-theme="cyber_ivory"] .nav-item button:hover,
-html[data-theme="cyber_ivory"] .settings-nav-item.active {
+html[data-theme="cyber_ivory"] .nav-item.active a, html[data-theme="prism"] .nav-item.active a,
+html[data-theme="cyber_ivory"] .nav-item.active button, html[data-theme="prism"] .nav-item.active button,
+html[data-theme="cyber_ivory"] .nav-item a:hover, html[data-theme="prism"] .nav-item a:hover,
+html[data-theme="cyber_ivory"] .nav-item button:hover, html[data-theme="prism"] .nav-item button:hover,
+html[data-theme="cyber_ivory"] .settings-nav-item.active, html[data-theme="prism"] .settings-nav-item.active {
     color: var(--text-pure) !important;
     background: rgba(15, 23, 42, 0.07) !important;
 }
@@ -9096,16 +9086,16 @@ html[data-theme="mint_light"] .telemetry-card,
 html[data-theme="mint_light"] .pc-spec-tile,
 html[data-theme="mint_light"] #createAdvancedAccordion,
 html[data-theme="mint_light"] #createGlobalAssetsChecklist label,
-html[data-theme="cyber_ivory"] .glass-card,
-html[data-theme="cyber_ivory"] .stat-card,
-html[data-theme="cyber_ivory"] .project-card,
-html[data-theme="cyber_ivory"] .service-card,
-html[data-theme="cyber_ivory"] .settings-section-card,
-html[data-theme="cyber_ivory"] .global-asset-card,
-html[data-theme="cyber_ivory"] .telemetry-card,
-html[data-theme="cyber_ivory"] .pc-spec-tile,
-html[data-theme="cyber_ivory"] #createAdvancedAccordion,
-html[data-theme="cyber_ivory"] #createGlobalAssetsChecklist label {
+html[data-theme="cyber_ivory"] .glass-card, html[data-theme="prism"] .glass-card,
+html[data-theme="cyber_ivory"] .stat-card, html[data-theme="prism"] .stat-card,
+html[data-theme="cyber_ivory"] .project-card, html[data-theme="prism"] .project-card,
+html[data-theme="cyber_ivory"] .service-card, html[data-theme="prism"] .service-card,
+html[data-theme="cyber_ivory"] .settings-section-card, html[data-theme="prism"] .settings-section-card,
+html[data-theme="cyber_ivory"] .global-asset-card, html[data-theme="prism"] .global-asset-card,
+html[data-theme="cyber_ivory"] .telemetry-card, html[data-theme="prism"] .telemetry-card,
+html[data-theme="cyber_ivory"] .pc-spec-tile, html[data-theme="prism"] .pc-spec-tile,
+html[data-theme="cyber_ivory"] #createAdvancedAccordion, html[data-theme="prism"] #createAdvancedAccordion,
+html[data-theme="cyber_ivory"] #createGlobalAssetsChecklist label, html[data-theme="prism"] #createGlobalAssetsChecklist label {
     background: #FFFFFF !important;
     border: 1px solid rgba(15, 23, 42, 0.14) !important;
     box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05) !important;
@@ -9114,7 +9104,7 @@ html[data-theme="cyber_ivory"] #createGlobalAssetsChecklist label {
 
 html[data-theme="solaris"] .pc-progress-track,
 html[data-theme="mint_light"] .pc-progress-track,
-html[data-theme="cyber_ivory"] .pc-progress-track {
+html[data-theme="cyber_ivory"] .pc-progress-track, html[data-theme="prism"] .pc-progress-track {
     background: rgba(15, 23, 42, 0.10) !important;
 }
 
@@ -9126,10 +9116,10 @@ html[data-theme="mint_light"] .modal-container,
 html[data-theme="mint_light"] .settings-suite-sidebar,
 html[data-theme="mint_light"] .settings-suite-footer,
 html[data-theme="mint_light"] .settings-sidebar-telemetry,
-html[data-theme="cyber_ivory"] .modal-container,
-html[data-theme="cyber_ivory"] .settings-suite-sidebar,
-html[data-theme="cyber_ivory"] .settings-suite-footer,
-html[data-theme="cyber_ivory"] .settings-sidebar-telemetry {
+html[data-theme="cyber_ivory"] .modal-container, html[data-theme="prism"] .modal-container,
+html[data-theme="cyber_ivory"] .settings-suite-sidebar, html[data-theme="prism"] .settings-suite-sidebar,
+html[data-theme="cyber_ivory"] .settings-suite-footer, html[data-theme="prism"] .settings-suite-footer,
+html[data-theme="cyber_ivory"] .settings-sidebar-telemetry, html[data-theme="prism"] .settings-sidebar-telemetry {
     background: #FFFFFF !important;
     color: var(--text-primary) !important;
     border-color: rgba(15, 23, 42, 0.15) !important;
@@ -9146,11 +9136,11 @@ html[data-theme="mint_light"] .modal-close-btn,
 html[data-theme="mint_light"] .card-more-btn,
 html[data-theme="mint_light"] .create-advanced-toggle,
 html[data-theme="mint_light"] .theme-filter-tab,
-html[data-theme="cyber_ivory"] .btn-pill.glass-secondary,
-html[data-theme="cyber_ivory"] .modal-close-btn,
-html[data-theme="cyber_ivory"] .card-more-btn,
-html[data-theme="cyber_ivory"] .create-advanced-toggle,
-html[data-theme="cyber_ivory"] .theme-filter-tab {
+html[data-theme="cyber_ivory"] .btn-pill.glass-secondary, html[data-theme="prism"] .btn-pill.glass-secondary,
+html[data-theme="cyber_ivory"] .modal-close-btn, html[data-theme="prism"] .modal-close-btn,
+html[data-theme="cyber_ivory"] .card-more-btn, html[data-theme="prism"] .card-more-btn,
+html[data-theme="cyber_ivory"] .create-advanced-toggle, html[data-theme="prism"] .create-advanced-toggle,
+html[data-theme="cyber_ivory"] .theme-filter-tab, html[data-theme="prism"] .theme-filter-tab {
     background: rgba(15, 23, 42, 0.06) !important;
     color: var(--text-pure) !important;
     border: 1px solid rgba(15, 23, 42, 0.18) !important;
@@ -9158,7 +9148,7 @@ html[data-theme="cyber_ivory"] .theme-filter-tab {
 
 html[data-theme="solaris"] .btn-pill.glass-amber,
 html[data-theme="mint_light"] .btn-pill.glass-amber,
-html[data-theme="cyber_ivory"] .btn-pill.glass-amber {
+html[data-theme="cyber_ivory"] .btn-pill.glass-amber, html[data-theme="prism"] .btn-pill.glass-amber {
     background: rgba(217, 119, 6, 0.12) !important;
     color: #92400E !important;
     border: 1px solid rgba(217, 119, 6, 0.35) !important;
@@ -9166,7 +9156,7 @@ html[data-theme="cyber_ivory"] .btn-pill.glass-amber {
 
 html[data-theme="solaris"] .card-more-dropdown,
 html[data-theme="mint_light"] .card-more-dropdown,
-html[data-theme="cyber_ivory"] .card-more-dropdown {
+html[data-theme="cyber_ivory"] .card-more-dropdown, html[data-theme="prism"] .card-more-dropdown {
     background: #FFFFFF !important;
     border: 1px solid rgba(15, 23, 42, 0.18) !important;
     box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16) !important;
@@ -9175,16 +9165,16 @@ html[data-theme="solaris"] .card-more-dropdown button,
 html[data-theme="solaris"] .card-more-dropdown a,
 html[data-theme="mint_light"] .card-more-dropdown button,
 html[data-theme="mint_light"] .card-more-dropdown a,
-html[data-theme="cyber_ivory"] .card-more-dropdown button,
-html[data-theme="cyber_ivory"] .card-more-dropdown a {
+html[data-theme="cyber_ivory"] .card-more-dropdown button, html[data-theme="prism"] .card-more-dropdown button,
+html[data-theme="cyber_ivory"] .card-more-dropdown a, html[data-theme="prism"] .card-more-dropdown a {
     color: var(--text-pure) !important;
 }
 html[data-theme="solaris"] .card-more-dropdown button:hover,
 html[data-theme="solaris"] .card-more-dropdown a:hover,
 html[data-theme="mint_light"] .card-more-dropdown button:hover,
 html[data-theme="mint_light"] .card-more-dropdown a:hover,
-html[data-theme="cyber_ivory"] .card-more-dropdown button:hover,
-html[data-theme="cyber_ivory"] .card-more-dropdown a:hover {
+html[data-theme="cyber_ivory"] .card-more-dropdown button:hover, html[data-theme="prism"] .card-more-dropdown button:hover,
+html[data-theme="cyber_ivory"] .card-more-dropdown a:hover, html[data-theme="prism"] .card-more-dropdown a:hover {
     background: rgba(15, 23, 42, 0.06) !important;
 }
 
@@ -9196,17 +9186,17 @@ html[data-theme="mint_light"] input.form-control,
 html[data-theme="mint_light"] select.form-control,
 html[data-theme="mint_light"] textarea.form-control,
 html[data-theme="mint_light"] .settings-theme-search input,
-html[data-theme="cyber_ivory"] input.form-control,
-html[data-theme="cyber_ivory"] select.form-control,
-html[data-theme="cyber_ivory"] textarea.form-control,
-html[data-theme="cyber_ivory"] .settings-theme-search input {
+html[data-theme="cyber_ivory"] input.form-control, html[data-theme="prism"] input.form-control,
+html[data-theme="cyber_ivory"] select.form-control, html[data-theme="prism"] select.form-control,
+html[data-theme="cyber_ivory"] textarea.form-control, html[data-theme="prism"] textarea.form-control,
+html[data-theme="cyber_ivory"] .settings-theme-search input, html[data-theme="prism"] .settings-theme-search input {
     background: #FFFFFF !important;
     color: #0F172A !important;
     border: 1px solid rgba(15, 23, 42, 0.25) !important;
 }
 html[data-theme="solaris"] .form-control::placeholder,
 html[data-theme="mint_light"] .form-control::placeholder,
-html[data-theme="cyber_ivory"] .form-control::placeholder {
+html[data-theme="cyber_ivory"] .form-control::placeholder, html[data-theme="prism"] .form-control::placeholder {
     color: #64748B !important;
     opacity: 1 !important;
 }
@@ -9220,10 +9210,10 @@ html[data-theme="mint_light"] .pc-accent-sky,
 html[data-theme="mint_light"] .pc-accent-sky-soft,
 html[data-theme="mint_light"] .pc-local-badge,
 html[data-theme="mint_light"] .status-pill-uptime,
-html[data-theme="cyber_ivory"] .pc-accent-sky,
-html[data-theme="cyber_ivory"] .pc-accent-sky-soft,
-html[data-theme="cyber_ivory"] .pc-local-badge,
-html[data-theme="cyber_ivory"] .status-pill-uptime {
+html[data-theme="cyber_ivory"] .pc-accent-sky, html[data-theme="prism"] .pc-accent-sky,
+html[data-theme="cyber_ivory"] .pc-accent-sky-soft, html[data-theme="prism"] .pc-accent-sky-soft,
+html[data-theme="cyber_ivory"] .pc-local-badge, html[data-theme="prism"] .pc-local-badge,
+html[data-theme="cyber_ivory"] .status-pill-uptime, html[data-theme="prism"] .status-pill-uptime {
     color: #0369A1 !important;
 }
 html[data-theme="solaris"] .pc-accent-emerald,
@@ -9232,9 +9222,9 @@ html[data-theme="solaris"] .status-pill-online,
 html[data-theme="mint_light"] .pc-accent-emerald,
 html[data-theme="mint_light"] .pc-accent-emerald-soft,
 html[data-theme="mint_light"] .status-pill-online,
-html[data-theme="cyber_ivory"] .pc-accent-emerald,
-html[data-theme="cyber_ivory"] .pc-accent-emerald-soft,
-html[data-theme="cyber_ivory"] .status-pill-online {
+html[data-theme="cyber_ivory"] .pc-accent-emerald, html[data-theme="prism"] .pc-accent-emerald,
+html[data-theme="cyber_ivory"] .pc-accent-emerald-soft, html[data-theme="prism"] .pc-accent-emerald-soft,
+html[data-theme="cyber_ivory"] .status-pill-online, html[data-theme="prism"] .status-pill-online {
     color: #047857 !important;
 }
 html[data-theme="solaris"] .pc-accent-amber,
@@ -9243,39 +9233,39 @@ html[data-theme="solaris"] .status-pill-projects,
 html[data-theme="mint_light"] .pc-accent-amber,
 html[data-theme="mint_light"] .pc-accent-amber-soft,
 html[data-theme="mint_light"] .status-pill-projects,
-html[data-theme="cyber_ivory"] .pc-accent-amber,
-html[data-theme="cyber_ivory"] .pc-accent-amber-soft,
-html[data-theme="cyber_ivory"] .status-pill-projects {
+html[data-theme="cyber_ivory"] .pc-accent-amber, html[data-theme="prism"] .pc-accent-amber,
+html[data-theme="cyber_ivory"] .pc-accent-amber-soft, html[data-theme="prism"] .pc-accent-amber-soft,
+html[data-theme="cyber_ivory"] .status-pill-projects, html[data-theme="prism"] .status-pill-projects {
     color: #B45309 !important;
 }
 html[data-theme="solaris"] .pc-accent-violet,
 html[data-theme="mint_light"] .pc-accent-violet,
-html[data-theme="cyber_ivory"] .pc-accent-violet {
+html[data-theme="cyber_ivory"] .pc-accent-violet, html[data-theme="prism"] .pc-accent-violet {
     color: #5B21B6 !important;
 }
 html[data-theme="solaris"] .pc-accent-cyan,
 html[data-theme="mint_light"] .pc-accent-cyan,
-html[data-theme="cyber_ivory"] .pc-accent-cyan {
+html[data-theme="cyber_ivory"] .pc-accent-cyan, html[data-theme="prism"] .pc-accent-cyan {
     color: #0E7490 !important;
 }
 html[data-theme="solaris"] .pc-accent-pink,
 html[data-theme="solaris"] .pc-accent-pink-soft,
 html[data-theme="mint_light"] .pc-accent-pink,
 html[data-theme="mint_light"] .pc-accent-pink-soft,
-html[data-theme="cyber_ivory"] .pc-accent-pink,
-html[data-theme="cyber_ivory"] .pc-accent-pink-soft {
+html[data-theme="cyber_ivory"] .pc-accent-pink, html[data-theme="prism"] .pc-accent-pink,
+html[data-theme="cyber_ivory"] .pc-accent-pink-soft, html[data-theme="prism"] .pc-accent-pink-soft {
     color: #BE185D !important;
 }
 html[data-theme="solaris"] .global-asset-badge.theme,
 html[data-theme="mint_light"] .global-asset-badge.theme,
-html[data-theme="cyber_ivory"] .global-asset-badge.theme {
+html[data-theme="cyber_ivory"] .global-asset-badge.theme, html[data-theme="prism"] .global-asset-badge.theme {
     background: rgba(124, 58, 237, 0.12) !important;
     color: #5B21B6 !important;
     border-color: rgba(124, 58, 237, 0.35) !important;
 }
 html[data-theme="solaris"] .global-asset-badge.plugin,
 html[data-theme="mint_light"] .global-asset-badge.plugin,
-html[data-theme="cyber_ivory"] .global-asset-badge.plugin {
+html[data-theme="cyber_ivory"] .global-asset-badge.plugin, html[data-theme="prism"] .global-asset-badge.plugin {
     background: rgba(5, 150, 105, 0.12) !important;
     color: #065F46 !important;
     border-color: rgba(5, 150, 105, 0.35) !important;
@@ -9284,8 +9274,8 @@ html[data-theme="solaris"] .settings-suite-badge,
 html[data-theme="solaris"] .port-status-badge,
 html[data-theme="mint_light"] .settings-suite-badge,
 html[data-theme="mint_light"] .port-status-badge,
-html[data-theme="cyber_ivory"] .settings-suite-badge,
-html[data-theme="cyber_ivory"] .port-status-badge {
+html[data-theme="cyber_ivory"] .settings-suite-badge, html[data-theme="prism"] .settings-suite-badge,
+html[data-theme="cyber_ivory"] .port-status-badge, html[data-theme="prism"] .port-status-badge {
     background: rgba(37, 99, 235, 0.10) !important;
     color: #1D4ED8 !important;
     border-color: rgba(37, 99, 235, 0.28) !important;
@@ -9302,11 +9292,11 @@ html[data-theme="mint_light"] .spec-val,
 html[data-theme="mint_light"] .panel-header-title h2,
 html[data-theme="mint_light"] .section-heading h2,
 html[data-theme="mint_light"] .daemon-state-label,
-html[data-theme="cyber_ivory"] .card-site-name,
-html[data-theme="cyber_ivory"] .spec-val,
-html[data-theme="cyber_ivory"] .panel-header-title h2,
-html[data-theme="cyber_ivory"] .section-heading h2,
-html[data-theme="cyber_ivory"] .daemon-state-label,
+html[data-theme="cyber_ivory"] .card-site-name, html[data-theme="prism"] .card-site-name,
+html[data-theme="cyber_ivory"] .spec-val, html[data-theme="prism"] .spec-val,
+html[data-theme="cyber_ivory"] .panel-header-title h2, html[data-theme="prism"] .panel-header-title h2,
+html[data-theme="cyber_ivory"] .section-heading h2, html[data-theme="prism"] .section-heading h2,
+html[data-theme="cyber_ivory"] .daemon-state-label, html[data-theme="prism"] .daemon-state-label,
 html[data-theme="cyber_hybrid"] .card-site-name,
 html[data-theme="cyber_hybrid"] .spec-val {
     color: #0F172A !important;
@@ -9316,15 +9306,15 @@ html[data-theme="solaris"] .spec-label,
 html[data-theme="solaris"] .service-sub,
 html[data-theme="mint_light"] .spec-label,
 html[data-theme="mint_light"] .service-sub,
-html[data-theme="cyber_ivory"] .spec-label,
-html[data-theme="cyber_ivory"] .service-sub,
+html[data-theme="cyber_ivory"] .spec-label, html[data-theme="prism"] .spec-label,
+html[data-theme="cyber_ivory"] .service-sub, html[data-theme="prism"] .service-sub,
 html[data-theme="cyber_hybrid"] .spec-label {
     color: #475569 !important;
 }
 
 html[data-theme="solaris"] .card-specs-matrix,
 html[data-theme="mint_light"] .card-specs-matrix,
-html[data-theme="cyber_ivory"] .card-specs-matrix,
+html[data-theme="cyber_ivory"] .card-specs-matrix, html[data-theme="prism"] .card-specs-matrix,
 html[data-theme="cyber_hybrid"] .card-specs-matrix {
     background: rgba(15, 23, 42, 0.03) !important;
     border: 1px solid rgba(15, 23, 42, 0.08) !important;
@@ -9334,8 +9324,8 @@ html[data-theme="solaris"] .card-btn-action.secondary-glass,
 html[data-theme="solaris"] .card-btn-icon,
 html[data-theme="mint_light"] .card-btn-action.secondary-glass,
 html[data-theme="mint_light"] .card-btn-icon,
-html[data-theme="cyber_ivory"] .card-btn-action.secondary-glass,
-html[data-theme="cyber_ivory"] .card-btn-icon,
+html[data-theme="cyber_ivory"] .card-btn-action.secondary-glass, html[data-theme="prism"] .card-btn-action.secondary-glass,
+html[data-theme="cyber_ivory"] .card-btn-icon, html[data-theme="prism"] .card-btn-icon,
 html[data-theme="cyber_hybrid"] .card-btn-action.secondary-glass,
 html[data-theme="cyber_hybrid"] .card-btn-icon {
     background: rgba(15, 23, 42, 0.06) !important;
@@ -9346,8 +9336,8 @@ html[data-theme="solaris"] .card-btn-action.secondary-glass:hover,
 html[data-theme="solaris"] .card-btn-icon:hover,
 html[data-theme="mint_light"] .card-btn-action.secondary-glass:hover,
 html[data-theme="mint_light"] .card-btn-icon:hover,
-html[data-theme="cyber_ivory"] .card-btn-action.secondary-glass:hover,
-html[data-theme="cyber_ivory"] .card-btn-icon:hover {
+html[data-theme="cyber_ivory"] .card-btn-action.secondary-glass:hover, html[data-theme="prism"] .card-btn-action.secondary-glass:hover,
+html[data-theme="cyber_ivory"] .card-btn-icon:hover, html[data-theme="prism"] .card-btn-icon:hover {
     background: rgba(15, 23, 42, 0.12) !important;
 }
 
@@ -9359,10 +9349,10 @@ html[data-theme="mint_light"] .service-tile,
 html[data-theme="mint_light"] .server-monitor-glass-panel,
 html[data-theme="mint_light"] .anti-sluggishness-glass-panel,
 html[data-theme="mint_light"] .about-pc-glass-panel,
-html[data-theme="cyber_ivory"] .service-tile,
-html[data-theme="cyber_ivory"] .server-monitor-glass-panel,
-html[data-theme="cyber_ivory"] .anti-sluggishness-glass-panel,
-html[data-theme="cyber_ivory"] .about-pc-glass-panel {
+html[data-theme="cyber_ivory"] .service-tile, html[data-theme="prism"] .service-tile,
+html[data-theme="cyber_ivory"] .server-monitor-glass-panel, html[data-theme="prism"] .server-monitor-glass-panel,
+html[data-theme="cyber_ivory"] .anti-sluggishness-glass-panel, html[data-theme="prism"] .anti-sluggishness-glass-panel,
+html[data-theme="cyber_ivory"] .about-pc-glass-panel, html[data-theme="prism"] .about-pc-glass-panel {
     background: rgba(255, 255, 255, 0.92) !important;
     border: 1px solid rgba(15, 23, 42, 0.14) !important;
     box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05) !important;
@@ -9370,7 +9360,7 @@ html[data-theme="cyber_ivory"] .about-pc-glass-panel {
 
 html[data-theme="solaris"] .service-status-badge,
 html[data-theme="mint_light"] .service-status-badge,
-html[data-theme="cyber_ivory"] .service-status-badge {
+html[data-theme="cyber_ivory"] .service-status-badge, html[data-theme="prism"] .service-status-badge {
     background: rgba(15, 23, 42, 0.05) !important;
     border: 1px solid rgba(15, 23, 42, 0.12) !important;
     color: #0F172A !important;
@@ -9378,25 +9368,25 @@ html[data-theme="cyber_ivory"] .service-status-badge {
 
 html[data-theme="solaris"] .text-emerald,
 html[data-theme="mint_light"] .text-emerald,
-html[data-theme="cyber_ivory"] .text-emerald,
+html[data-theme="cyber_ivory"] .text-emerald, html[data-theme="prism"] .text-emerald,
 html[data-theme="cyber_hybrid"] .text-emerald {
     color: #047857 !important;
 }
 html[data-theme="solaris"] .text-blue,
 html[data-theme="mint_light"] .text-blue,
-html[data-theme="cyber_ivory"] .text-blue,
+html[data-theme="cyber_ivory"] .text-blue, html[data-theme="prism"] .text-blue,
 html[data-theme="cyber_hybrid"] .text-blue {
     color: #1D4ED8 !important;
 }
 html[data-theme="solaris"] .text-rose,
 html[data-theme="mint_light"] .text-rose,
-html[data-theme="cyber_ivory"] .text-rose,
+html[data-theme="cyber_ivory"] .text-rose, html[data-theme="prism"] .text-rose,
 html[data-theme="cyber_hybrid"] .text-rose {
     color: #BE123C !important;
 }
 html[data-theme="solaris"] .tag-framework-pill.wp,
 html[data-theme="mint_light"] .tag-framework-pill.wp,
-html[data-theme="cyber_ivory"] .tag-framework-pill.wp,
+html[data-theme="cyber_ivory"] .tag-framework-pill.wp, html[data-theme="prism"] .tag-framework-pill.wp,
 html[data-theme="cyber_hybrid"] .tag-framework-pill.wp {
     background: rgba(37, 99, 235, 0.12) !important;
     color: #1D4ED8 !important;
@@ -9404,7 +9394,7 @@ html[data-theme="cyber_hybrid"] .tag-framework-pill.wp {
 }
 html[data-theme="solaris"] .tag-framework-pill.php,
 html[data-theme="mint_light"] .tag-framework-pill.php,
-html[data-theme="cyber_ivory"] .tag-framework-pill.php,
+html[data-theme="cyber_ivory"] .tag-framework-pill.php, html[data-theme="prism"] .tag-framework-pill.php,
 html[data-theme="cyber_hybrid"] .tag-framework-pill.php {
     background: rgba(124, 58, 237, 0.12) !important;
     color: #5B21B6 !important;
@@ -9412,7 +9402,7 @@ html[data-theme="cyber_hybrid"] .tag-framework-pill.php {
 }
 html[data-theme="solaris"] .stat-badge,
 html[data-theme="mint_light"] .stat-badge,
-html[data-theme="cyber_ivory"] .stat-badge,
+html[data-theme="cyber_ivory"] .stat-badge, html[data-theme="prism"] .stat-badge,
 html[data-theme="cyber_hybrid"] .stat-badge {
     background: rgba(15, 23, 42, 0.06) !important;
     color: #0F172A !important;
@@ -9462,25 +9452,25 @@ html, body, .main-content, .modal-body, .modal-container {
 /* Light-Theme Scrollbar Contrast */
 html[data-theme="solaris"] *,
 html[data-theme="mint_light"] *,
-html[data-theme="cyber_ivory"] * {
+html[data-theme="cyber_ivory"] *, html[data-theme="prism"] * {
     scrollbar-color: rgba(15, 23, 42, 0.24) transparent;
 }
 
 html[data-theme="solaris"] ::-webkit-scrollbar-track,
 html[data-theme="mint_light"] ::-webkit-scrollbar-track,
-html[data-theme="cyber_ivory"] ::-webkit-scrollbar-track {
+html[data-theme="cyber_ivory"] ::-webkit-scrollbar-track, html[data-theme="prism"] ::-webkit-scrollbar-track {
     background: rgba(15, 23, 42, 0.04);
 }
 
 html[data-theme="solaris"] ::-webkit-scrollbar-thumb,
 html[data-theme="mint_light"] ::-webkit-scrollbar-thumb,
-html[data-theme="cyber_ivory"] ::-webkit-scrollbar-thumb {
+html[data-theme="cyber_ivory"] ::-webkit-scrollbar-thumb, html[data-theme="prism"] ::-webkit-scrollbar-thumb {
     background: rgba(15, 23, 42, 0.22);
 }
 
 html[data-theme="solaris"] ::-webkit-scrollbar-thumb:hover,
 html[data-theme="mint_light"] ::-webkit-scrollbar-thumb:hover,
-html[data-theme="cyber_ivory"] ::-webkit-scrollbar-thumb:hover {
+html[data-theme="cyber_ivory"] ::-webkit-scrollbar-thumb:hover, html[data-theme="prism"] ::-webkit-scrollbar-thumb:hover {
     background: rgba(var(--theme-accent-rgb, 37, 99, 235), 0.65);
 }
 
@@ -9536,7 +9526,7 @@ html[data-theme="mint_light"] {
     --cursor-pill-bg: rgba(209, 250, 229, 0.92);
     --cursor-label-color: #064e3b;
 }
-html[data-theme="cyber_ivory"] {
+html[data-theme="cyber_ivory"], html[data-theme="prism"] {
     --cursor-accent: #8b5cf6;
     --cursor-glow: rgba(139, 92, 246, 0.25);
     --cursor-core-bg: rgba(250, 248, 245, 0.82);
@@ -10086,7 +10076,7 @@ html[data-theme="solar_dusk"] {
         }
         html[data-theme="solaris"] .zynth-dialog-card,
         html[data-theme="mint_light"] .zynth-dialog-card,
-        html[data-theme="cyber_ivory"] .zynth-dialog-card {
+        html[data-theme="cyber_ivory"] .zynth-dialog-card, html[data-theme="prism"] .zynth-dialog-card {
             background: rgba(255, 255, 255, 0.96);
             color: #0F172A;
             border-color: rgba(15, 23, 42, 0.14);
@@ -10094,36 +10084,36 @@ html[data-theme="solar_dusk"] {
         }
         html[data-theme="solaris"] .zynth-dialog-title,
         html[data-theme="mint_light"] .zynth-dialog-title,
-        html[data-theme="cyber_ivory"] .zynth-dialog-title {
+        html[data-theme="cyber_ivory"] .zynth-dialog-title, html[data-theme="prism"] .zynth-dialog-title {
             color: #0F172A;
         }
         html[data-theme="solaris"] .zynth-dialog-body,
         html[data-theme="mint_light"] .zynth-dialog-body,
-        html[data-theme="cyber_ivory"] .zynth-dialog-body {
+        html[data-theme="cyber_ivory"] .zynth-dialog-body, html[data-theme="prism"] .zynth-dialog-body {
             color: #334155;
         }
         html[data-theme="solaris"] .zynth-dialog-input,
         html[data-theme="mint_light"] .zynth-dialog-input,
-        html[data-theme="cyber_ivory"] .zynth-dialog-input {
+        html[data-theme="cyber_ivory"] .zynth-dialog-input, html[data-theme="prism"] .zynth-dialog-input {
             background: #F8FAFC;
             color: #0F172A;
             border-color: rgba(15, 23, 42, 0.2);
         }
         html[data-theme="solaris"] .sidebar-notif-card,
         html[data-theme="mint_light"] .sidebar-notif-card,
-        html[data-theme="cyber_ivory"] .sidebar-notif-card {
+        html[data-theme="cyber_ivory"] .sidebar-notif-card, html[data-theme="prism"] .sidebar-notif-card {
             background: rgba(255, 255, 255, 0.88) !important;
             border-color: rgba(15, 23, 42, 0.14) !important;
             box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
         }
         html[data-theme="solaris"] #sidebarNotifTitle,
         html[data-theme="mint_light"] #sidebarNotifTitle,
-        html[data-theme="cyber_ivory"] #sidebarNotifTitle {
+        html[data-theme="cyber_ivory"] #sidebarNotifTitle, html[data-theme="prism"] #sidebarNotifTitle {
             color: #0F172A !important;
         }
         html[data-theme="solaris"] #sidebarNotifDesc,
         html[data-theme="mint_light"] #sidebarNotifDesc,
-        html[data-theme="cyber_ivory"] #sidebarNotifDesc {
+        html[data-theme="cyber_ivory"] #sidebarNotifDesc, html[data-theme="prism"] #sidebarNotifDesc {
             color: #475569 !important;
         }
         html, body, .sidebar, .main-content, .project-card, .stat-glass-card, .pc-spec-tile, .btn-pill, .card-btn-action, .card-btn-icon, .settings-nav-item {
@@ -10177,6 +10167,7 @@ html[data-theme="solar_dusk"] {
 
 
 </style>
+    <link rel="stylesheet" href="prism.css?v=270">
 </head>
 <body>
     <!-- Aurora Lighting Mesh Layers -->
@@ -10273,7 +10264,7 @@ html[data-theme="solar_dusk"] {
                         <span id="sidebarNotifBadge" style="font-size: 10.5px; font-weight: 800; color: #34D399; letter-spacing: 0.02em;">● Checking...</span>
                         <a href="https://zynthstack.com" target="_blank" data-cursor-label="Website" onclick="event.stopPropagation(); return openExternalUrl(event, this.href, 'ZynthStack website');" style="font-size: 10.5px; font-weight: 700; color: #38BDF8; text-decoration: none; white-space: nowrap;">Website ↗</a>
                     </div>
-                    <div id="sidebarNotifTitle" style="font-size: 12px; font-weight: 700; color: var(--text-pure, #F8FAFC); line-height: 1.3; margin-bottom: 2px;">ZynthStack Launchpad v2.6.0</div>
+                    <div id="sidebarNotifTitle" style="font-size: 12px; font-weight: 700; color: var(--text-pure, #F8FAFC); line-height: 1.3; margin-bottom: 2px;">ZynthStack Launchpad v2.7.1</div>
                     <div id="sidebarNotifDesc" style="font-size: 11px; color: var(--text-muted, #94A3B8); line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;">Synced with live releases</div>
                 </div>
             </div>
@@ -10315,7 +10306,7 @@ html[data-theme="solar_dusk"] {
                         <button type="button" class="btn-pill primary-blue" data-cursor-label="New Project" onclick="openCreateModal()" style="white-space: nowrap;">
                             <span>➕</span> <span>New Project</span>
                         </button>
-                        <a href="http://localhost/phpmyadmin/" target="_blank" class="btn-pill glass-secondary" data-cursor-label="phpMyAdmin" style="white-space: nowrap;">
+                        <a href="<?= zynth_web_base() ?>/phpmyadmin/" target="_blank" class="btn-pill glass-secondary" data-cursor-label="phpMyAdmin" style="white-space: nowrap;">
                             <span>🗄️</span> <span>phpMyAdmin</span>
                         </a>
                     </div>
@@ -10427,7 +10418,7 @@ html[data-theme="solar_dusk"] {
                 <div class="stat-glass-card accent-emerald" data-cursor-label="Servers">
                     <div class="stat-card-head">
                         <div class="stat-icon-wrapper">⚡</div>
-                        <span class="stat-trend-tag" style="background: rgba(16, 185, 129, 0.2); color: #34D399;">100% Up</span>
+                        <span class="stat-trend-tag" style="background: rgba(16, 185, 129, 0.2); color: #34D399;"><?= $serverOnlineCount === 2 ? 'All running' : 'Database off' ?></span>
                     </div>
                     <div>
                         <div class="stat-number-box">
@@ -10456,7 +10447,7 @@ html[data-theme="solar_dusk"] {
                 <div class="stat-glass-card accent-orange" data-cursor-label="Storage">
                     <div class="stat-card-head">
                         <div class="stat-icon-wrapper">💾</div>
-                        <span class="stat-trend-tag" style="background: rgba(249, 115, 22, 0.2); color: #FB923C;">Local SSD</span>
+                        <span class="stat-trend-tag" style="background: rgba(249, 115, 22, 0.2); color: #FB923C;">This PC</span>
                     </div>
                     <div>
                         <div class="stat-number-box">
@@ -10470,13 +10461,13 @@ html[data-theme="solar_dusk"] {
                 <div class="stat-glass-card accent-cyan" data-cursor-label="Websites">
                     <div class="stat-card-head">
                         <div class="stat-icon-wrapper">🌐</div>
-                        <span class="stat-trend-tag" style="background: rgba(148, 163, 184, 0.14); color: var(--text-secondary);"><?= $publishedCount > 0 ? 'Local Active' : '0 Sites' ?></span>
+                        <span class="stat-trend-tag" style="background: rgba(148, 163, 184, 0.14); color: var(--text-secondary);">Newest site version</span>
                     </div>
                     <div>
                         <div class="stat-number-box">
-                            <span class="stat-value"><?= $publishedCount ?></span>
+                            <span class="stat-value"><?= htmlspecialchars($localWpVersions ? $localWpVersions[0] : 'None') ?></span>
                         </div>
-                        <div class="stat-label" data-i18n="stat_published">Published Websites</div>
+                        <div class="stat-label">WordPress</div>
                     </div>
                 </div>
 
@@ -10488,7 +10479,7 @@ html[data-theme="solar_dusk"] {
                     </div>
                     <div>
                         <div class="stat-number-box">
-                            <span class="stat-value"><?= $activeServicesCount ?> / 6</span>
+                            <span class="stat-value"><?= $activeServicesCount ?> / 3</span>
                         </div>
                         <div class="stat-label" data-i18n="stat_services">Active Services</div>
                     </div>
@@ -10652,13 +10643,13 @@ html[data-theme="solar_dusk"] {
                     </div>
                 </div>
 
-                <!-- 6 Interactive Service Tiles with Glowing Status Indicators -->
+                <!-- What is running -->
                 <div class="services-monitor-grid">
                     <!-- Apache -->
-                    <div class="service-tile <?= empty($daemonStates['apache']) ? 'daemon-stopped' : '' ?>" data-daemon="apache" onclick="toggleDaemonCard('apache', this)" title="Click to toggle Apache HTTP">
+                    <div class="service-tile <?= empty($daemonStates['apache']) ? 'daemon-stopped' : '' ?>" data-daemon="apache">
                         <div class="service-meta-left">
                             <span class="service-title">Apache HTTP</span>
-                            <span class="service-sub">Port 80 &amp; 8081+ • Web Server</span>
+                            <span class="service-sub">Port <?= zynth_web_port() ?> &amp; 8081+ • Web Server</span>
                         </div>
                         <div class="service-status-badge">
                             <span class="health-indicator-dot <?= !empty($daemonStates['apache']) ? 'green' : 'red' ?>"></span>
@@ -10667,10 +10658,10 @@ html[data-theme="solar_dusk"] {
                     </div>
 
                     <!-- MySQL -->
-                    <div class="service-tile <?= (!$dbOnline || empty($daemonStates['mysql'])) ? 'daemon-stopped' : '' ?>" data-daemon="mysql" onclick="toggleDaemonCard('mysql', this)" title="Click to toggle MySQL Database">
+                    <div class="service-tile <?= (!$dbOnline || empty($daemonStates['mysql'])) ? 'daemon-stopped' : '' ?>" data-daemon="mysql">
                         <div class="service-meta-left">
                             <span class="service-title">MySQL Database</span>
-                            <span class="service-sub">Port 3306 • MariaDB</span>
+                            <span class="service-sub">Port <?= zynth_db_port() ?> • MariaDB</span>
                         </div>
                         <div class="service-status-badge">
                             <span class="health-indicator-dot <?= ($dbOnline && !empty($daemonStates['mysql'])) ? 'green' : 'red' ?>"></span>
@@ -10679,7 +10670,7 @@ html[data-theme="solar_dusk"] {
                     </div>
 
                     <!-- PHP Runtime -->
-                    <div class="service-tile <?= empty($daemonStates['php']) ? 'daemon-stopped' : '' ?>" data-daemon="php" onclick="toggleDaemonCard('php', this)" title="Click to toggle PHP Runtime">
+                    <div class="service-tile <?= empty($daemonStates['php']) ? 'daemon-stopped' : '' ?>" data-daemon="php">
                         <div class="service-meta-left">
                             <span class="service-title">PHP Runtime</span>
                             <span class="service-sub">v<?= PHP_VERSION ?> • Zend Engine</span>
@@ -10690,76 +10681,13 @@ html[data-theme="solar_dusk"] {
                         </div>
                     </div>
 
-                    <!-- SSL -->
-                    <div class="service-tile <?= empty($daemonStates['ssl']) ? 'daemon-stopped' : '' ?>" data-daemon="ssl" onclick="toggleDaemonCard('ssl', this)" title="Click to toggle SSL Engine">
-                        <div class="service-meta-left">
-                            <span class="service-title">SSL Engine</span>
-                            <span class="service-sub">HTTPS • OpenSSL 3.0</span>
-                        </div>
-                        <div class="service-status-badge">
-                            <span class="health-indicator-dot <?= !empty($daemonStates['ssl']) ? 'green' : 'red' ?>"></span>
-                            <span class="daemon-state-label"><?= !empty($daemonStates['ssl']) ? 'Active' : 'Disabled' ?></span>
-                        </div>
-                    </div>
-
-                    <!-- FTP -->
-                    <div class="service-tile <?= empty($daemonStates['ftp']) ? 'daemon-stopped' : '' ?>" data-daemon="ftp" onclick="toggleDaemonCard('ftp', this)" title="Click to toggle FTP Daemon">
-                        <div class="service-meta-left">
-                            <span class="service-title">FTP Daemon</span>
-                            <span class="service-sub">Port 21 • File Transfer</span>
-                        </div>
-                        <div class="service-status-badge">
-                            <span class="health-indicator-dot <?= !empty($daemonStates['ftp']) ? 'green' : 'red' ?>"></span>
-                            <span class="daemon-state-label"><?= !empty($daemonStates['ftp']) ? 'Running' : 'Stopped' ?></span>
-                        </div>
-                    </div>
-
-                    <!-- Firewall -->
-                    <div class="service-tile <?= empty($daemonStates['firewall']) ? 'daemon-stopped' : '' ?>" data-daemon="firewall" onclick="toggleDaemonCard('firewall', this)" title="Click to toggle Firewall &amp; Filter">
-                        <div class="service-meta-left">
-                            <span class="service-title">Firewall &amp; Filter</span>
-                            <span class="service-sub">Internal Loopback Guard</span>
-                        </div>
-                        <div class="service-status-badge">
-                            <span class="health-indicator-dot <?= !empty($daemonStates['firewall']) ? 'green' : 'red' ?>"></span>
-                            <span class="daemon-state-label"><?= !empty($daemonStates['firewall']) ? 'Loopback Only' : 'Bypassed' ?></span>
-                        </div>
-                    </div>
                 </div>
-
-                <!-- Sparkline Realtime Monitoring Graph -->
-                <div class="sparkline-system-row">
-                    <div class="sparkline-chart-box">
-                        <div class="sparkline-header">
-                            <span class="sparkline-title">Realtime Workload Activity (CPU / Memory Flux)</span>
-                            <span style="font-size: 11px; font-weight: 700; color: #34D399;">● Live Stream</span>
-                        </div>
-                        <svg class="sparkline-svg" id="sparklineSvg" viewBox="0 0 600 52" preserveAspectRatio="none">
-                            <defs>
-                                <linearGradient id="sparklineGrad" x1="0" y1="0" x2="0" y2="1">
-                                    <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.45"/>
-                                    <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
-                                </linearGradient>
-                            </defs>
-                            <path id="sparklineArea" d="" fill="url(#sparklineGrad)"/>
-                            <path id="sparklineLine" d="" fill="none" stroke="#60A5FA" stroke-width="2.5" stroke-linecap="round"/>
-                        </svg>
-                    </div>
-                    <div class="system-specs-mini-grid">
-                        <div class="spec-counter-box">
-                            <span class="spec-counter-val" id="cpuLoadText">12%</span>
-                            <span class="spec-counter-label">System CPU</span>
-                        </div>
-                        <div class="spec-counter-box">
-                            <span class="spec-counter-val" id="ramLoadText">24%</span>
-                            <span class="spec-counter-label">RAM Usage</span>
-                        </div>
-                        <div class="spec-counter-box">
-                            <span class="spec-counter-val" style="color: #34D399;">12ms</span>
-                            <span class="spec-counter-label">Latency</span>
-                        </div>
-                    </div>
+                <?php if (!$dbOnline && !empty($daemonStates['mysql'])): $dbProblem = zynth_db_problem(); ?>
+                <div id="dbProblem" role="status" style="margin-top: 14px; padding: 13px 16px; border-radius: 14px; border: 1px solid rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.08); display: flex; gap: 14px; align-items: center; justify-content: space-between; flex-wrap: wrap;">
+                    <span style="flex: 1 1 320px; font-size: 13.5px; line-height: 1.5;"><strong>The database is off.</strong> <?= htmlspecialchars($dbProblem !== '' ? $dbProblem : 'Press Start All to start it.') ?></span>
+                    <button type="button" class="btn-pill glass-secondary" onclick="viewServerLogs('mysql')">Database log</button>
                 </div>
+                <?php endif; ?>
             </section>
 
             <!-- ==============================================
@@ -10839,8 +10767,8 @@ html[data-theme="solar_dusk"] {
                                     </span>
                                 </div>
                                 <div class="spec-item">
-                                    <span class="spec-label">SSL Engine</span>
-                                    <span class="spec-val text-emerald">Active HTTPS</span>
+                                    <span class="spec-label">PHP</span>
+                                    <span class="spec-val text-emerald"><?= PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION ?></span>
                                 </div>
                             </div>
 
@@ -10851,7 +10779,7 @@ html[data-theme="solar_dusk"] {
                                 </a>
 
                                 <?php if ($s['is_wp']): ?>
-                                    <a href="http://localhost/zynth/?action=autologin&site=<?= rawurlencode($s['name']) ?>" target="_blank" onclick="return openExternalUrl(event, this.href, '<?= htmlspecialchars($s['name']) ?> (Admin)')" class="card-btn-action primary-purple" title="WP Admin">
+                                    <a href="<?= zynth_web_base() ?>/zynth/?action=autologin&site=<?= rawurlencode($s['name']) ?>" target="_blank" onclick="return openExternalUrl(event, this.href, '<?= htmlspecialchars($s['name']) ?> (Admin)')" class="card-btn-action primary-purple" title="WP Admin">
                                         <span>⚡</span> <span>Admin</span>
                                     </a>
                                 <?php endif; ?>
@@ -11005,6 +10933,10 @@ html[data-theme="solar_dusk"] {
             <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 20px;">
                 <input type="checkbox" id="dropDbCheckbox" checked style="accent-color: #EF4444; width: 16px; height: 16px;">
                 <span style="font-size: 13.5px; color: var(--text-primary);" data-i18n="chk_drop_db">Also drop associated MySQL database</span>
+            </label>
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 20px;">
+                <input type="checkbox" id="safetyZipCheckbox" checked style="accent-color: #10B981; width: 16px; height: 16px;">
+                <span style="font-size: 13.5px; color: var(--text-primary);">Make a safety backup first</span>
             </label>
             <div class="modal-footer-actions">
                 <button type="button" class="btn-pill glass-secondary" onclick="closeDeleteModal()" data-i18n="btn_cancel">Cancel</button>
@@ -11175,7 +11107,7 @@ html[data-theme="solar_dusk"] {
                 <div class="settings-suite-title">
                     <span>⚙️</span>
                     <span>ZynthStack Launchpad Settings</span>
-                    <span class="settings-suite-badge">v2.6 Enterprise</span>
+                    <span class="settings-suite-badge">Version 2.7</span>
                 </div>
                 <button type="button" class="modal-close-btn" onclick="closeSettingsModal()" title="Close Settings (Esc)">✕</button>
             </div>
@@ -11229,18 +11161,36 @@ html[data-theme="solar_dusk"] {
                         <div class="settings-theme-toolbar">
                             <div class="settings-theme-search">
                                 <span class="settings-theme-search-icon">🔍</span>
-                                <input type="text" id="themeSearchInput" placeholder="Filter 11 themes by title or style..." oninput="filterThemesInSettings()">
+                                <input type="text" id="themeSearchInput" placeholder="Filter 12 themes by title or style..." oninput="filterThemesInSettings()">
                             </div>
                             <div class="theme-filter-tabs">
-                                <button type="button" class="theme-filter-tab active" data-filter="all" onclick="filterThemeCategory('all', this)">All (11)</button>
+                                <button type="button" class="theme-filter-tab active" data-filter="all" onclick="filterThemeCategory('all', this)">All (12)</button>
                                 <button type="button" class="theme-filter-tab" data-filter="dark" onclick="filterThemeCategory('dark', this)">Dark (5)</button>
-                                <button type="button" class="theme-filter-tab" data-filter="light" onclick="filterThemeCategory('light', this)">Light (3)</button>
+                                <button type="button" class="theme-filter-tab" data-filter="light" onclick="filterThemeCategory('light', this)">Light (4)</button>
                                 <button type="button" class="theme-filter-tab" data-filter="hybrid" onclick="filterThemeCategory('hybrid', this)">Hybrid (3)</button>
                             </div>
                         </div>
 
                         <!-- 2-Column Virtual Theme Grid -->
                         <div class="settings-theme-grid" id="themeSelectorGrid">
+                            <!-- 0. Zynth Prism: the look of zynthstack.com -->
+                            <div class="theme-preview-card <?= ($activeTheme === 'prism') ? 'active' : '' ?>" data-theme-card="prism" data-category="light" style="--card-accent: #6c4bff; --card-glow: rgba(108, 75, 255, 0.3);" onclick="selectAppTheme('prism')">
+                                <div class="theme-swatch-banner" style="background: radial-gradient(60% 90% at 15% 20%, rgba(108,75,255,.4), transparent), radial-gradient(60% 90% at 90% 20%, rgba(255,92,122,.35), transparent), radial-gradient(60% 90% at 60% 110%, rgba(25,211,162,.4), transparent), #f7f5ff;">
+                                    <div class="theme-swatch-glass" style="background: #ffffff; border-color: rgba(108, 75, 255, 0.25);">
+                                        <span class="theme-swatch-dot" style="background: #6c4bff;"></span>
+                                        <span class="theme-swatch-bar" style="background: linear-gradient(90deg, #6c4bff, #ff5c7a);"></span>
+                                    </div>
+                                    <span class="theme-swatch-orb" style="background: #19d3a2;"></span>
+                                </div>
+                                <div class="theme-card-meta">
+                                    <div class="theme-card-title-row">
+                                        <span class="theme-card-name">Zynth Prism</span>
+                                        <span class="theme-active-pill">✓ Active</span>
+                                    </div>
+                                    <div class="theme-card-desc">Light and clear, like zynthstack.com. The standard look.</div>
+                                </div>
+                            </div>
+
                             <!-- 1. Cyberpunk Midnight -->
                             <div class="theme-preview-card <?= ($activeTheme === 'cyberpunk') ? 'active' : '' ?>" data-theme-card="cyberpunk" data-category="dark" style="--card-accent: #00f2fe; --card-glow: rgba(0, 242, 254, 0.35);" onclick="selectAppTheme('cyberpunk')">
                                 <div class="theme-swatch-banner" style="background: linear-gradient(135deg, #080c14 0%, #0f203c 65%, #16325c 100%);">
@@ -11455,14 +11405,14 @@ html[data-theme="solar_dusk"] {
                                     <span class="settings-row-desc">Standard local HTTP web server listening socket</span>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 10px;">
-                                    <input type="number" id="cfgHttpPort" class="form-control" value="80" style="width: 85px; text-align: center; font-weight: 800;" readonly>
-                                    <button type="button" class="btn-pill glass-primary" style="padding: 7px 14px; font-size: 12px;" onclick="testPortAvailability(80, 'netStatus80')">
-                                        <span>🔍</span> <span>Test Port 80</span>
+                                    <input type="number" id="cfgHttpPort" class="form-control" value="<?= zynth_web_port() ?>" style="width: 85px; text-align: center; font-weight: 800;" readonly>
+                                    <button type="button" class="btn-pill glass-primary" style="padding: 7px 14px; font-size: 12px;" onclick="testPortAvailability(<?= zynth_web_port() ?>, 'netStatus80')">
+                                        <span>🔍</span> <span>Test Port <?= zynth_web_port() ?></span>
                                     </button>
                                 </div>
                             </div>
                             <div id="netStatus80" class="port-status-badge">
-                                <span>🟢</span> <span>Port 80 Bound &amp; Active (Apache HTTPD)</span>
+                                <span>🟢</span> <span>Port <?= zynth_web_port() ?> Bound &amp; Active (Apache HTTPD)</span>
                             </div>
 
                             <div class="settings-row" style="border-top: 1px solid rgba(148, 163, 184, 0.12); padding-top: 12px;">
@@ -11471,20 +11421,11 @@ html[data-theme="solar_dusk"] {
                                     <span class="settings-row-desc">Primary local developer host bindings</span>
                                 </div>
                                 <div style="display: flex; gap: 8px;">
-                                    <span class="tag-framework-pill wp">http://localhost/</span>
+                                    <span class="tag-framework-pill wp"><?= zynth_web_base() ?>/</span>
                                     <span class="tag-framework-pill php">http://127.0.0.1/</span>
                                 </div>
                             </div>
 
-                            <div class="settings-row" style="border-top: 1px solid rgba(148, 163, 184, 0.12); padding-top: 12px;">
-                                <div class="settings-row-col">
-                                    <span class="settings-row-label">SSL &amp; HTTPS Engine</span>
-                                    <span class="settings-row-desc">Local development self-signed certificate authority &amp; HTTP/2 transport</span>
-                                </div>
-                                <span class="port-status-badge">
-                                    <span>🔒</span> <span>Active HTTPS (TLSv1.3)</span>
-                                </span>
-                            </div>
                         </div>
 
                         <!-- Custom Port Scanner -->
@@ -11517,14 +11458,14 @@ html[data-theme="solar_dusk"] {
                                     <span class="settings-row-desc">TCP/IP network listening port for MySQL / MariaDB queries</span>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 10px;">
-                                    <input type="number" id="cfgDbPort" class="form-control" value="3306" style="width: 85px; text-align: center; font-weight: 800;" readonly>
-                                    <button type="button" class="btn-pill glass-primary" style="padding: 7px 14px; font-size: 12px;" onclick="testPortAvailability(3306, 'dbStatus3306')">
+                                    <input type="number" id="cfgDbPort" class="form-control" value="<?= zynth_db_port() ?>" style="width: 85px; text-align: center; font-weight: 800;" readonly>
+                                    <button type="button" class="btn-pill glass-primary" style="padding: 7px 14px; font-size: 12px;" onclick="testPortAvailability(<?= zynth_db_port() ?>, 'dbStatus3306')">
                                         <span>⚡</span> <span>Ping DB Daemon</span>
                                     </button>
                                 </div>
                             </div>
                             <div id="dbStatus3306" class="port-status-badge">
-                                <span>🟢</span> <span>Port 3306 Connected (MariaDB SQL) • ~1ms latency</span>
+                                <span>🟢</span> <span>Port <?= zynth_db_port() ?> Connected (MariaDB SQL) • ~1ms latency</span>
                             </div>
 
                             <div class="settings-row" style="border-top: 1px solid rgba(148, 163, 184, 0.12); padding-top: 12px;">
@@ -11554,7 +11495,7 @@ html[data-theme="solar_dusk"] {
                             </div>
                             <div class="settings-card-desc">Access full phpMyAdmin web dashboard to execute SQL queries, inspect tables, and import/export dumps.</div>
                             <div>
-                                <a href="http://localhost/phpmyadmin/" target="_blank" onclick="return openExternalUrl(event, this.href, 'phpMyAdmin')" class="btn-pill primary-purple" style="padding: 8px 18px; font-size: 12px; display: inline-flex;">
+                                <a href="<?= zynth_web_base() ?>/phpmyadmin/" target="_blank" onclick="return openExternalUrl(event, this.href, 'phpMyAdmin')" class="btn-pill primary-purple" style="padding: 8px 18px; font-size: 12px; display: inline-flex;">
                                     <span>🗄️</span> <span>Launch phpMyAdmin</span>
                                 </a>
                             </div>
@@ -11635,23 +11576,6 @@ html[data-theme="solar_dusk"] {
                             </div>
                         </div>
 
-                        <!-- Privacy & Anonymous Telemetry -->
-                        <div class="settings-section-card" style="margin-top: 14px;">
-                            <div class="settings-card-title">
-                                <span>🛡️</span> <span>Privacy &amp; Anonymous Telemetry</span>
-                            </div>
-                            <div class="settings-row" style="align-items: flex-start; gap: 14px;">
-                                <div class="settings-row-col">
-                                    <span class="settings-row-label">Share Anonymous Usage &amp; Crash Telemetry</span>
-                                    <span class="settings-row-desc">Help improve ZynthStack Launchpad by sharing anonymous app version, crash, and basic system telemetry (OS tier, CPU tier, and a random Install ID). Windows hostnames, personal files, site data, and passwords are never sent. <a href="https://zynthstack.com/privacy" target="_blank" onclick="return openExternalUrl(event, this.href, 'Privacy Policy')" style="color: var(--cyan, #38BDF8);">Privacy Policy</a></span>
-                                </div>
-                                <label style="display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-primary); white-space: nowrap;">
-                                    <input type="checkbox" id="telemetryOptInToggle" <?= $telemetryOptIn ? 'checked' : '' ?> onchange="toggleTelemetryOptIn(this.checked)" style="width: 17px; height: 17px; accent-color: #06B6D4; cursor: pointer;">
-                                    <span id="telemetryOptInLabel"><?= $telemetryOptIn ? 'Enabled' : 'Disabled' ?></span>
-                                </label>
-                            </div>
-                        </div>
-
                         <!-- AI Project Diagnosis (Optional BYOK Groq API) -->
                         <div class="settings-section-card" style="margin-top: 14px;">
                             <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px;">
@@ -11712,8 +11636,8 @@ html[data-theme="solar_dusk"] {
                                     Z
                                 </div>
                                 <div>
-                                    <div style="font-size: 16px; font-weight: 800; color: var(--text-pure); letter-spacing: 0.6px;">ZYNTHSTACK LAUNCHPAD <span class="settings-suite-badge">v2.6 Enterprise</span></div>
-                                    <div style="font-size: 12px; color: var(--text-secondary);">Enterprise Local WordPress &amp; PHP Development Studio</div>
+                                    <div style="font-size: 16px; font-weight: 800; color: var(--text-pure); letter-spacing: 0.6px;">ZYNTHSTACK LAUNCHPAD <span class="settings-suite-badge">Version 2.7</span></div>
+                                    <div style="font-size: 12px; color: var(--text-secondary);">WordPress and PHP on your own PC</div>
                                 </div>
                             </div>
 
@@ -11899,6 +11823,7 @@ html[data-theme="solar_dusk"] {
     let tick = 0;
 
     const THEME_MODES = {
+        prism:        { mode: 'prism',        count: 0,  colors: ['#6C4BFF', '#FF5C7A', '#19D3A2'] },
         cyberpunk:    { mode: 'cyberpunk',    count: 54, colors: ['#22D3EE', '#06B6D4', '#3B82F6'] },
         matrix:       { mode: 'matrix',       count: 68, colors: ['#10B981', '#34D399', '#059669'] },
         amethyst:     { mode: 'amethyst',     count: 42, colors: ['#A855F7', '#C084FC', '#7C3AED'] },
@@ -11915,7 +11840,7 @@ html[data-theme="solar_dusk"] {
     const GLYPHS = '01ZYNTHアイウエオカキクケコ∑∆∇';
 
     function getActiveThemeId() {
-        return document.documentElement.getAttribute('data-theme') || 'cyberpunk';
+        return document.documentElement.getAttribute('data-theme') || 'prism';
     }
 
     function getThemeSpec() {
@@ -12430,54 +12355,6 @@ html[data-theme="solar_dusk"] {
 
 
         // ----------------------------------------------------
-        // SPARKLINE ACTIVITY GRAPH (REALTIME FLUX SIMULATION)
-        // ----------------------------------------------------
-        (function initSparkline() {
-            const area = document.getElementById('sparklineArea');
-            const line = document.getElementById('sparklineLine');
-            if (!area || !line) return;
-
-            const points = [15, 18, 14, 22, 28, 20, 24, 30, 25, 29, 35, 32, 28, 38, 42, 36, 40, 48, 44, 50];
-            const width = 600;
-            const height = 52;
-
-            function renderSparkline() {
-                const step = width / (points.length - 1);
-                let d = `M 0,${height - points[0]}`;
-                for (let i = 1; i < points.length; i++) {
-                    const cx = (i - 0.5) * step;
-                    const prevX = (i - 1) * step;
-                    const prevY = height - points[i - 1];
-                    const curX = i * step;
-                    const curY = height - points[i];
-                    d += ` C ${cx},${prevY} ${cx},${curY} ${curX},${curY}`;
-                }
-                line.setAttribute('d', d);
-                const areaD = d + ` L ${width},${height} L 0,${height} Z`;
-                area.setAttribute('d', areaD);
-            }
-
-            setInterval(() => {
-                points.shift();
-                const last = points[points.length - 1];
-                let next = last + (Math.random() * 16 - 8);
-                if (next < 8) next = 12;
-                if (next > 48) next = 44;
-                points.push(next);
-                renderSparkline();
-
-                const cpu = Math.round(next * 1.5 + 5);
-                const ram = Math.round(next * 0.8 + 22);
-                const cpuEl = document.getElementById('cpuLoadText');
-                const ramEl = document.getElementById('ramLoadText');
-                if (cpuEl) cpuEl.innerText = cpu + '%';
-                if (ramEl) ramEl.innerText = ram + '%';
-            }, 2500);
-
-            renderSparkline();
-        })();
-
-        // ----------------------------------------------------
         // I18N DICTIONARY & LANGUAGE HANDLER
         // ----------------------------------------------------
         
@@ -12910,7 +12787,7 @@ html[data-theme="solar_dusk"] {
             pins.forEach(p => {
                 const a = document.createElement('a');
                 a.className = 'chip-pill';
-                a.href = `http://localhost/${p}/`;
+                a.href = `<?= zynth_web_base() ?>/${p}/`;
                 a.target = '_blank';
                 a.innerHTML = `<span>📌</span> <strong>${p}</strong>`;
                 wrap.appendChild(a);
@@ -13053,7 +12930,7 @@ html[data-theme="solar_dusk"] {
                         const injSuffix = injCount > 0 ? (' (' + injCount + ' global asset' + (injCount === 1 ? '' : 's') + ' injected)') : '';
                         showToast((d.message || ('Project ' + name + ' created successfully!')) + injSuffix, 'success');
                         closeCreateModal();
-                        const homeUrl = 'http://localhost/' + encodeURIComponent(name) + '/';
+                        const homeUrl = '<?= zynth_web_base() ?>/' + encodeURIComponent(name) + '/';
                         window.open(homeUrl, '_blank');
                         setTimeout(() => location.reload(), 600);
                     } else {
@@ -13150,7 +13027,8 @@ html[data-theme="solar_dusk"] {
                     action: 'delete_site',
                     site: pendingDeleteSite,
                     delete_db: dropDb,
-                    drop_db: dropDb
+                    drop_db: dropDb,
+                    create_backup: document.getElementById('safetyZipCheckbox').checked
                 })
             })
                 .then(r => r.json())
@@ -13226,19 +13104,21 @@ html[data-theme="solar_dusk"] {
                     return r.json();
                 })
                 .then(d => {
-                    if (!d || !d.success) {
-                        throw new Error((d && d.error) || 'Server command failed');
-                    }
-                    if (d.states) {
+                    if (d && d.states) {
                         document.querySelectorAll('.service-tile[data-daemon]').forEach(tile => {
                             const key = tile.getAttribute('data-daemon');
                             if (key && key in d.states) {
-                                applyDaemonTileState(key, tile, !!d.states[key]);
+                                applyDaemonTileState(key, tile, key === 'mysql' ? !!d.mysql_online : !!d.states[key]);
                             }
                         });
                     }
+                    if (!d || !d.success) {
+                        throw new Error((d && d.error) || 'Server command failed');
+                    }
+                    const box = document.getElementById('dbProblem');
+                    if (box) box.remove();
                     showToast(d.message || 'Command executed', doAction === 'stop_all' ? 'info' : 'success');
-                    setTimeout(() => location.reload(), 650);
+                    setTimeout(() => location.reload(), d.moved ? 6000 : 1200);
                 })
                 .catch(err => {
                     btns.forEach(b => { b.disabled = false; });
@@ -14106,31 +13986,18 @@ html[data-theme="solar_dusk"] {
             }
         }
 
-        function toggleTelemetryOptIn(enabled) {
-            const lbl = document.getElementById('telemetryOptInLabel');
-            if (lbl) lbl.textContent = enabled ? 'Enabled' : 'Disabled';
-            fetch('?action=save_setting&key=telemetry_opt_in&value=' + (enabled ? '1' : '0'), { method: 'POST' })
-                .then(r => r.json())
-                .then(d => {
-                    if (d && d.success) {
-                        showToast(enabled ? 'Anonymous telemetry enabled.' : 'Anonymous telemetry disabled. No usage telemetry will be sent.', 'info');
-                    }
-                })
-                .catch(() => {});
-        }
-
         function copySystemDiagnostics() {
             const diag = [
                 '=== ZYNTHSTACK LAUNCHPAD SYSTEM DIAGNOSTICS ===',
-                'Version: 2.5 Enterprise (com.zynthstack.desktop)',
+                'Version: 2.7.1',
                 'Timestamp: ' + new Date().toISOString(),
                 'User Agent: ' + navigator.userAgent,
                 'Screen Resolution: ' + window.screen.width + 'x' + window.screen.height,
                 'Device Pixel Ratio: ' + window.devicePixelRatio,
-                'Active Theme: ' + (document.documentElement.getAttribute('data-theme') || 'cyberpunk'),
+                'Active Theme: ' + (document.documentElement.getAttribute('data-theme') || 'prism'),
                 'Performance Mode: ' + (localStorage.getItem('zynth_perf_mode') || 'high'),
-                'Web Server Port: 80 (Apache 2.4.58)',
-                'Database Port: 3306 (MariaDB 11.4.14 LTS)',
+                'Web Server Port: <?= zynth_web_port() ?> (Apache 2.4)',
+                'Database Port: <?= zynth_db_port() ?> (MariaDB 11.4.14 LTS)',
                 '====================================='
             ].join('\\n');
 
@@ -14142,9 +14009,9 @@ html[data-theme="solar_dusk"] {
         }
 
         function resetSettingsToDefaults() {
-            selectAppTheme('cyberpunk');
+            selectAppTheme('prism');
             setCanvasPerformanceMode('high');
-            showToast('Settings reset to factory defaults (Cyberpunk Midnight, 60 FPS).', 'success');
+            showToast('Settings reset to factory defaults (Zynth Prism, 60 FPS).', 'success');
         }
 
         function importZynthConfigDialog() {
@@ -15114,7 +14981,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const sidebarPill = document.getElementById('studioUpdateSidebarBadge');
 
             if (!data || !data.success) {
-                if (verEl) verEl.textContent = 'Installed: v' + ((data && data.installed_version) || '2.5.0') + ' • Offline';
+                if (verEl) verEl.textContent = 'Installed: v' + ((data && data.installed_version) || '2.7.1') + ' • Offline';
                 if (sumEl) sumEl.textContent = (data && data.error) || 'Unable to check updates right now.';
                 if (badgeEl) {
                     badgeEl.textContent = 'Offline';
@@ -15170,7 +15037,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     badgeEl.style.background = 'rgba(16, 185, 129, 0.18)';
                     badgeEl.style.color = '#34D399';
                 }
-                if (sumEl) sumEl.textContent = 'You are running the latest ZynthStack Launchpad Enterprise release.';
+                if (sumEl) sumEl.textContent = 'You are running the latest version.';
                 if (notesBox) notesBox.style.display = 'none';
                 if (installBtn) installBtn.style.display = 'none';
                 if (sidebarPill) sidebarPill.style.display = 'none';
@@ -15193,7 +15060,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!data || !data.success) {
                 badge.textContent = '● Local Mode';
                 badge.style.color = '#94A3B8';
-                title.textContent = 'ZynthStack Launchpad v' + ((data && data.installed_version) || '2.5.0');
+                title.textContent = 'ZynthStack Launchpad v' + ((data && data.installed_version) || '2.7.1');
                 desc.textContent = 'Offline • Click to retry sync';
                 card.style.borderColor = 'rgba(148, 163, 184, 0.22)';
                 return;
@@ -15219,7 +15086,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 badge.textContent = '● Up to Date';
                 badge.style.color = '#34D399';
-                title.textContent = 'ZynthStack Launchpad v' + (data.installed_version || '2.5.0');
+                title.textContent = 'ZynthStack Launchpad v' + (data.installed_version || '2.7.1');
                 desc.textContent = 'Live release verified';
                 card.style.borderColor = 'rgba(52, 211, 153, 0.28)';
                 card.setAttribute('data-cursor-label', 'App Updates');
@@ -15328,7 +15195,16 @@ document.addEventListener('DOMContentLoaded', () => {
         window.ZynthErrorHelper = (function() {
             function explain(ctx, raw) {
                 const msg = String(raw || 'Unexpected error');
-                if (/port|80|3306|bind|use|10061|refused/i.test(msg) || ctx === 'server_ctrl') {
+                if (ctx === 'server_ctrl') {
+                    return {
+                        broke: 'The database does not run',
+                        cause: msg,
+                        raw: 'The database log shows the technical details.',
+                        fixLabel: 'Open the database log',
+                        fixFn: () => viewServerLogs('mysql')
+                    };
+                }
+                if (/port|80|3306|bind|use|10061|refused/i.test(msg)) {
                     return {
                         broke: 'Web Server / Database Service Action Failed',
                         cause: /3306|mysql|mariadb|10061/i.test(msg)
@@ -15628,34 +15504,12 @@ document.addEventListener('DOMContentLoaded', () => {
             if (isActive) {
                 tileEl.classList.remove('daemon-stopped');
                 if (dot) { dot.classList.remove('red'); dot.classList.add('green'); }
-                if (lbl) lbl.textContent = (daemonKey === 'ssl') ? 'Active' : (daemonKey === 'firewall' ? 'Loopback Only' : 'Running');
+                if (lbl) lbl.textContent = 'Running';
             } else {
                 tileEl.classList.add('daemon-stopped');
                 if (dot) { dot.classList.remove('green'); dot.classList.add('red'); }
-                if (lbl) lbl.textContent = (daemonKey === 'ssl') ? 'Disabled' : (daemonKey === 'firewall' ? 'Bypassed' : 'Stopped');
+                if (lbl) lbl.textContent = 'Stopped';
             }
-        }
-
-        function toggleDaemonCard(daemonKey, tileEl) {
-            const wasStopped = tileEl.classList.contains('daemon-stopped');
-            const optimisticActive = wasStopped;
-            applyDaemonTileState(daemonKey, tileEl, optimisticActive);
-
-            fetch('?action=toggle_daemon&daemon=' + encodeURIComponent(daemonKey))
-                .then(r => r.json())
-                .then(d => {
-                    if (!d || !d.success) {
-                        applyDaemonTileState(daemonKey, tileEl, !optimisticActive);
-                        showToast((d && d.error) || 'Failed to toggle service', 'error');
-                        return;
-                    }
-                    applyDaemonTileState(daemonKey, tileEl, !!d.active);
-                    showToast(daemonKey.toUpperCase() + (d.active ? ' daemon started.' : ' daemon paused.'), d.active ? 'success' : 'info');
-                })
-                .catch(err => {
-                    applyDaemonTileState(daemonKey, tileEl, !optimisticActive);
-                    showToast('Daemon toggle error: ' + err.message, 'error');
-                });
         }
 
         // Live WordPress Core Telemetry Loader
@@ -15879,7 +15733,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <div class="form-group">
                 <label>Target Project Identifier (Folder &amp; Local URL)</label>
                 <input type="text" id="importSiteNameInput" class="form-control" placeholder="e.g. client-store" required pattern="[a-zA-Z0-9_\-]+">
-                <small style="color: var(--text-muted); font-size: 11.5px;">Accessible at <code>http://localhost/&lt;name&gt;/</code> and a dedicated local port (8081+).</small>
+                <small style="color: var(--text-muted); font-size: 11.5px;">Accessible at <code><?= zynth_web_base() ?>/&lt;name&gt;/</code> and a dedicated local port (8081+).</small>
             </div>
 
             <div style="padding: 12px 14px; border-radius: 12px; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.28); margin-bottom: 16px;">
@@ -16171,7 +16025,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <div style="display: flex; flex-direction: column; gap: 12px; font-size: 13px;">
                 <div style="background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.3); border-radius: 10px; padding: 12px 14px;">
                     <div style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: #F87171; margin-bottom: 4px;">Likely Cause</div>
-                    <div id="errLikelyCause" style="color: #F1F5F9; line-height: 1.5;"></div>
+                    <div id="errLikelyCause" style="color: var(--text-pure, #F1F5F9); line-height: 1.5;"></div>
                 </div>
                 <div style="background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 10px; padding: 10px 12px; font-family: monospace; font-size: 11.5px; color: #94A3B8; word-break: break-word;" id="errRawDetail"></div>
             </div>
@@ -16272,7 +16126,7 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="modal-container" style="max-width: 560px; width: 92%;">
             <div class="modal-header-row">
                 <div class="modal-title">
-                    <span>🚀</span> <span>ZynthStack Launchpad Studio Updater</span>
+                    <span>🚀</span> <span>Launchpad updates</span>
                 </div>
                 <button type="button" class="modal-close-btn" onclick="closeStudioUpdaterModal()">✕</button>
             </div>
@@ -16281,10 +16135,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     <div>
                         <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #94A3B8; font-weight: 700;">Version Status</div>
                         <div style="font-size: 19px; font-weight: 800; color: #22D3EE; margin-top: 4px;" id="studioUpdaterVersions">
-                            Installed: v2.5.0 &bull; Latest: Checking...
+                            Installed: v2.7.1 &bull; Latest: Checking...
                         </div>
                         <div id="studioUpdaterSummary" style="font-size: 12.5px; color: #94A3B8; margin-top: 4px;">
-                            Querying zynthstack.com release manifest...
+                            Asking zynthstack.com for the newest version...
                         </div>
                     </div>
                     <span class="stat-trend-tag" id="studioUpdaterBadge" style="background: rgba(56, 189, 248, 0.16); color: #38BDF8; white-space: nowrap;">Checking</span>

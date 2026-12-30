@@ -1,0 +1,69 @@
+/* Zynth Prism: the look of zynthstack.com. The standard theme of Launchpad. */
+html[data-theme="prism"] {
+  --bg-top-left:#f7f5ff; --bg-center:#f7f5ff; --bg-top-right:#f7f5ff; --bg-bottom:#f7f5ff;
+  --zynth-violet:#6c4bff; --zynth-cyan:#5a3bf0; --zynth-purple:#6c4bff; --zynth-glow:rgba(108,75,255,.25);
+  --theme-accent:#6c4bff; --theme-accent-rgb:108,75,255; --cyan:#4a2fe0;
+  --bg-glass-card:#fff; --bg-glass-card-hover:#fff; --bg-glass-panel:#fff; --bg-glass-modal:#fff; --bg-glass-input:#f7f5ff; --bg-glass-dropdown:#fff; --bg-glass-subtile:#f7f5ff;
+  --border-glass:1px solid rgba(22,18,51,.09); --border-glass-strong:1px solid rgba(108,75,255,.4); --border-glass-subtle:1px solid rgba(22,18,51,.07);
+  --shadow-card:0 18px 40px -28px rgba(22,18,51,.4); --shadow-card-hover:0 24px 50px -28px rgba(22,18,51,.5);
+  --text-pure:#161233; --text-primary:#161233; --text-secondary:#5a557a; --text-muted:#5a557a;
+  --btn-blue:linear-gradient(135deg,#6c4bff,#8b6bff); --btn-purple:linear-gradient(135deg,#6c4bff,#8b6bff); --btn-green:linear-gradient(135deg,#0b8f6b,#0fa57c); --btn-red:linear-gradient(135deg,#d92f55,#ec4568);
+  --radius-card:24px; --radius-panel:28px; --radius-modal:30px; --radius-input:14px;
+}
+html[data-theme="prism"] body {
+  font-family:"Segoe UI Variable Display","Segoe UI",Inter,system-ui,sans-serif;
+  background:radial-gradient(55% 50% at 18% 15%,rgba(108,75,255,.17),transparent 70%),radial-gradient(50% 55% at 88% 25%,rgba(255,92,122,.14),transparent 70%),radial-gradient(60% 60% at 60% 98%,rgba(25,211,162,.15),transparent 70%),#f7f5ff !important;
+  background-attachment:fixed !important;
+}
+html[data-theme="prism"] #particlesCanvas, html[data-theme="prism"] #particleCanvas { display:none !important; }
+
+/* brand: the logo of the website */
+html[data-theme="prism"] .brand-logo-container { background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236c4bff'/%3E%3Cstop offset='.55' stop-color='%23ff5c7a'/%3E%3Cstop offset='1' stop-color='%23ffc933'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='32' fill='url(%23g)'/%3E%3Cpath d='M18 19h28v7L28 39h18v6H18v-7l18-13H18z' fill='%23fff'/%3E%3C/svg%3E") center/100% !important; border:0 !important; box-shadow:0 10px 22px -10px rgba(108,75,255,.7) !important; }
+html[data-theme="prism"] .brand-logo-container > svg, html[data-theme="prism"] .brand-logo-container::after, html[data-theme="prism"] .brand-pro-tag, html[data-theme="prism"] .brand-tagline-box { display:none !important; }
+html[data-theme="prism"] .brand-title-orion { background:none !important; -webkit-text-fill-color:#161233 !important; letter-spacing:-.01em !important; font-size:19px !important; }
+html[data-theme="prism"] .brand-title-studio { color:#4a2fe0 !important; letter-spacing:.04em !important; }
+
+/* side menu */
+html[data-theme="prism"] .sidebar { background:rgba(255,255,255,.86) !important; border:1px solid rgba(22,18,51,.06) !important; box-shadow:0 24px 50px -34px rgba(22,18,51,.5) !important; }
+html[data-theme="prism"] .nav-item a, html[data-theme="prism"] .nav-item button { font-family:inherit !important; font-weight:600 !important; border-radius:14px !important; }
+html[data-theme="prism"] .nav-item:not(.active) a:hover, html[data-theme="prism"] .nav-item:not(.active) button:hover { background:rgba(108,75,255,.08) !important; color:#4a2fe0 !important; }
+html[data-theme="prism"] .nav-item.active a, html[data-theme="prism"] .nav-item.active button, html[data-theme="prism"] .settings-nav-item.active { background:rgba(108,75,255,.12) !important; color:#4a2fe0 !important; border-color:transparent !important; box-shadow:none !important; }
+html[data-theme="prism"] .nav-item.active svg { color:#6c4bff !important; stroke:#6c4bff !important; filter:none !important; }
+html[data-theme="prism"] .sidebar-notif-card { background:#f7f5ff !important; border-color:rgba(108,75,255,.16) !important; }
+html[data-theme="prism"] .sidebar-notif-card a { color:#4a2fe0 !important; }
+
+/* buttons */
+html[data-theme="prism"] button, html[data-theme="prism"] input, html[data-theme="prism"] select, html[data-theme="prism"] textarea { font-family:inherit; }
+html[data-theme="prism"] .btn-pill { box-shadow:none !important; font-weight:600 !important; }
+html[data-theme="prism"] .btn-pill.glass-secondary, html[data-theme="prism"] .btn-pill.glass-amber, html[data-theme="prism"] .btn-pill:not([class*="primary"]):not([class*="danger"]):not([class*="green"]):not([class*="red"]):not([class*="emerald"]):not([class*="success"]), html[data-theme="prism"] .btn-sidebar-pill, html[data-theme="prism"] .card-btn-action.secondary-glass, html[data-theme="prism"] .card-btn-icon, html[data-theme="prism"] .card-more-btn, html[data-theme="prism"] .modal-close-btn, html[data-theme="prism"] .create-advanced-toggle, html[data-theme="prism"] .theme-filter-tab { background:#fff !important; color:#161233 !important; border:1px solid rgba(22,18,51,.14) !important; box-shadow:none !important; }
+html[data-theme="prism"] .btn-pill.glass-secondary:hover, html[data-theme="prism"] .btn-pill.glass-amber:hover, html[data-theme="prism"] .btn-sidebar-pill:hover, html[data-theme="prism"] .card-btn-action.secondary-glass:hover, html[data-theme="prism"] .card-btn-icon:hover, html[data-theme="prism"] .card-more-btn:hover, html[data-theme="prism"] .modal-close-btn:hover, html[data-theme="prism"] .create-advanced-toggle:hover, html[data-theme="prism"] .theme-filter-tab:hover { background:#f1edff !important; border-color:rgba(108,75,255,.45) !important; color:#4a2fe0 !important; }
+html[data-theme="prism"] .btn-pill[class*="primary"], html[data-theme="prism"] .card-btn-action[class*="primary"] { background:linear-gradient(135deg,#6c4bff,#7d5cff) !important; color:#fff !important; border:0 !important; box-shadow:0 12px 26px -14px rgba(108,75,255,.9) !important; }
+html[data-theme="prism"] .btn-pill[class*="green"], html[data-theme="prism"] .btn-pill[class*="emerald"], html[data-theme="prism"] .btn-pill[class*="success"], html[data-theme="prism"] .btn-pill[class*="green"] span, html[data-theme="prism"] .btn-pill[class*="emerald"] span { color:#fff !important; }
+html[data-theme="prism"] .theme-filter-tab.active { background:#6c4bff !important; color:#fff !important; border-color:#6c4bff !important; }
+
+/* tiles and cards */
+html[data-theme="prism"] .stat-card, html[data-theme="prism"] .project-card, html[data-theme="prism"] .glass-card { box-shadow:var(--shadow-card) !important; }
+html[data-theme="prism"] .daemon-state-label { background:none !important; border:0 !important; box-shadow:none !important; color:#0a7355 !important; }
+html[data-theme="prism"] .service-tile * { text-shadow:none !important; }
+html[data-theme="prism"] .card-specs-matrix, html[data-theme="prism"] .sparkline-system-row { background:#f7f5ff !important; border:1px solid rgba(108,75,255,.1) !important; box-shadow:none !important; }
+html[data-theme="prism"] .sparkline-title, html[data-theme="prism"] .spec-counter-val { color:#161233 !important; text-shadow:none !important; }
+html[data-theme="prism"] .spec-counter-label { color:#5a557a !important; }
+html[data-theme="prism"] .sparkline-header span:last-child { color:#0a7355 !important; }
+html[data-theme="prism"] #sparklineLine { stroke:#6c4bff; } html[data-theme="prism"] #sparklineGrad stop { stop-color:#6c4bff; }
+html[data-theme="prism"] .pc-spec-value, html[data-theme="prism"] .pc-spec-tile * { font-family:inherit !important; }
+
+/* windows */
+html[data-theme="prism"] .modal-overlay { background:rgba(22,18,51,.42) !important; }
+html[data-theme="prism"] .modal-container { box-shadow:0 50px 100px -40px rgba(22,18,51,.65) !important; border:0 !important; }
+html[data-theme="prism"] .form-control:focus, html[data-theme="prism"] input:focus { border-color:#6c4bff !important; box-shadow:0 0 0 4px rgba(108,75,255,.15) !important; }
+html[data-theme="prism"] :focus-visible { outline:3px solid #6c4bff; outline-offset:2px; }
+
+/* panels that carry dark colours in their own style */
+html[data-theme="prism"] .service-tile .service-status-badge { background:none !important; border:0 !important; box-shadow:none !important; }
+html[data-theme="prism"] .modal-container [style*="background: rgba(15, 23, 42"], html[data-theme="prism"] .modal-container [style*="background:rgba(15,23,42"] { background:#f7f5ff !important; border-color:rgba(108,75,255,.18) !important; color:#161233 !important; }
+html[data-theme="prism"] .modal-container [style*="background: rgba(2, 6, 23"], html[data-theme="prism"] .modal-container [style*="background:rgba(2,6,23"] { background:#161233 !important; }
+html[data-theme="prism"] .modal-container [style*="background: rgba(15, 23, 42"] [style*="color: #94A3B8"], html[data-theme="prism"] .modal-container [style*="background: rgba(15, 23, 42"] [style*="color: #E2E8F0"], html[data-theme="prism"] .modal-container [style*="background: rgba(15, 23, 42"] [style*="color: #CBD5E1"] { color:#5a557a !important; }
+html[data-theme="prism"] .modal-container [style*="background: rgba(15, 23, 42"] [style*="color: #22D3EE"], html[data-theme="prism"] .modal-container [style*="background: rgba(15, 23, 42"] [style*="color: #38BDF8"] { color:#4a2fe0 !important; }
+html[data-theme="prism"] .modal-container [style*="color: #34D399"] { color:#0a7355 !important; }
+html[data-theme="prism"] #confirmDeleteBtn, html[data-theme="prism"] .btn-pill.danger-red, html[data-theme="prism"] .btn-pill[class*="danger"] { background:#d92f55 !important; color:#fff !important; border:0 !important; }
+html[data-theme="prism"] #confirmDeleteBtn:hover, html[data-theme="prism"] .btn-pill[class*="danger"]:hover { background:#bd2348 !important; color:#fff !important; }
